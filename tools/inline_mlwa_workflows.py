@@ -13,6 +13,68 @@ DRIVERS_DIR = ROOT / "tools" / "mlwa_drivers"
 WORKFLOWS_DIR = ROOT / "workflows" / "mlwa"
 LOCAL_ROOTS = {"experiments", "models", "losses", "data", "evaluation", "training", "utils", "config", "paths"}
 
+# Third-party top-level module names already imported in Section 3 Master Imports of Notebook 06
+MASTER_IMPORTED_TOP_LEVELS = {
+    "albumentations",
+    "cv2",
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "PIL",
+    "scipy",
+    "sklearn",
+    "torch",
+    "torchvision",
+    "tqdm",
+}
+
+SECTION_GROUPS_06: List[Tuple[str, Sequence[str]]] = [
+    (
+        "## 7. Scientific Constants and Configuration Contracts",
+        ("experiments.mlwa.constants", "experiments.mlwa.config", "experiments.mlwa.plan", "experiments.mlwa.registry"),
+    ),
+    (
+        "## 8. Archive Staging and Asset Resolution Helpers",
+        ("experiments.mlwa.data_contract",),
+    ),
+    (
+        "## 9. Existing Model Architectures and Training Objectives",
+        (
+            "models.fusion",
+            "losses.qwk",
+            "losses.ordinal",
+            "models.heads.clm",
+            "models.heads.coral",
+            "models.heads.corn",
+            "models.heads.softmax",
+            "models.attention.cbam",
+            "models.attention.non_local",
+            "models.attention.quadrant_tokens",
+            "models.streams.global_context",
+            "models.streams.local_mil",
+            "experiments.mlwa.models_adapters",
+            "experiments.mlwa.objectives",
+        ),
+    ),
+    (
+        "## 10. Existing Preprocessing and Dataset Definitions",
+        (
+            "data.fov",
+            "data.registry",
+            "data.metadata",
+            "data.patches",
+            "data.preprocessing",
+            "data.transforms",
+            "utils.logging",
+            "data.datasets",
+        ),
+    ),
+    (
+        "## 11. Existing Evaluation and Trainer Definitions",
+        ("experiments.mlwa.evaluator", "experiments.mlwa.decoders", "experiments.mlwa.trainer", "experiments.mlwa.runner_utils"),
+    ),
+]
+
 
 def _module_to_path(module_name: str, repo_root: Path = ROOT) -> Optional[Path]:
     parts = module_name.split(".")
@@ -62,7 +124,12 @@ def resolve_transitive_closure(driver_path: Path, repo_root: Path = ROOT) -> Lis
     return ordered
 
 
-def _rewrite_source_standalone(source: str, drop_main_def: bool = False, drop_if_main: bool = True) -> str:
+def _rewrite_source_standalone(
+    source: str,
+    drop_main_def: bool = False,
+    drop_if_main: bool = True,
+    strip_master_third_party: bool = False,
+) -> str:
     """Strip __future__ annotations and local imports cleanly via AST spans."""
     lines = source.splitlines(keepends=True)
     tree = ast.parse(source)
@@ -71,13 +138,15 @@ def _rewrite_source_standalone(source: str, drop_main_def: bool = False, drop_if
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
             root_pkg = node.module.split(".")[0]
-            if node.module == "__future__" or root_pkg in LOCAL_ROOTS:
+            is_local = node.module == "__future__" or root_pkg in LOCAL_ROOTS
+            is_master_3p = strip_master_third_party and (root_pkg in MASTER_IMPORTED_TOP_LEVELS) and (node.col_offset == 0)
+            if is_local or is_master_3p:
                 assert node.end_lineno is not None
                 indent = lines[node.lineno - 1][: node.col_offset]
                 alias_lines = [
                     f"{indent}{a.asname} = {a.name}\n"
                     for a in node.names
-                    if a.asname and a.name != "*"
+                    if a.asname and a.name != "*" and is_local
                 ]
                 replacements.append((node.lineno, node.end_lineno, "".join(alias_lines)))
         elif isinstance(node, ast.Import):
@@ -87,6 +156,10 @@ def _rewrite_source_standalone(source: str, drop_main_def: bool = False, drop_if
                 if len(local_names) != len(node.names):
                     raise ValueError(f"Mixed local & stdlib import on line {node.lineno}; split them cleanly.")
                 replacements.append((node.lineno, node.end_lineno, ""))
+            elif strip_master_third_party and node.col_offset == 0:
+                if all(a.name.split(".")[0] in MASTER_IMPORTED_TOP_LEVELS for a in node.names):
+                    assert node.end_lineno is not None
+                    replacements.append((node.lineno, node.end_lineno, ""))
 
     for node in tree.body:
         if drop_if_main and isinstance(node, ast.If):
@@ -98,25 +171,97 @@ def _rewrite_source_standalone(source: str, drop_main_def: bool = False, drop_if
             assert node.end_lineno is not None
             replacements.append((node.lineno, node.end_lineno, ""))
 
-    # Deduplicate / merge non-overlapping spans and apply from bottom to top
     replacements.sort(key=lambda item: (item[0], item[1]), reverse=True)
     for start_ln, end_ln, repl_text in replacements:
         repl_lines = repl_text.splitlines(keepends=True) if repl_text else []
         lines[start_ln - 1 : end_ln] = repl_lines
 
     text = "".join(lines)
-    # Collapse excessive blank lines (> 2) caused by stripped import blocks
     text = re.sub(r"\n{4,}", "\n\n\n", text)
     return text.strip("\n") + "\n"
 
 
-def _split_driver_cells(driver_source: str) -> List[Tuple[bool, str]]:
-    """Split percent-cell script into [(is_markdown, body), ...]."""
-    chunks = re.split(r"^# %%(\s*\[markdown\])?[ \t]*\n", driver_source, flags=re.MULTILINE)
-    out: List[Tuple[bool, str]] = []
+def _split_constants_for_sections(constants_src: str) -> Tuple[str, str]:
+    """Split experiments.mlwa.constants into (scientific_constants_part, runtime_path_part)."""
+    marker = "def is_colab_runtime("
+    idx = constants_src.find(marker)
+    if idx == -1:
+        raise ValueError("Expected def is_colab_runtime(...) inside experiments/mlwa/constants.py")
+    sci_part = constants_src[:idx].rstrip() + "\n"
+    path_part = constants_src[idx:].lstrip()
+    return sci_part, path_part
+
+
+def _split_driver_cells(driver_source: str) -> List[Tuple[str, str]]:
+    """Split percent-cell script into [(cell_tag, body), ...]."""
+    chunks = re.split(r"^# %%([ \t]*(?:\[[^\]]+\])?)[ \t]*\n", driver_source, flags=re.MULTILINE)
+    out: List[Tuple[str, str]] = []
     for marker, body in zip(chunks[1::2], chunks[2::2]):
-        out.append((bool(marker), body.strip("\n")))
+        out.append((marker.strip(), body.strip("\n")))
     return out
+
+
+def _render_sectioned_notebook06(driver_path: Path, cells: List[Tuple[str, str]], deps: List[Tuple[str, Path]]) -> str:
+    """Render Notebook 06 using the explicit 15-section layout with zero early third-party imports."""
+    dep_map: Dict[str, Path] = dict(deps)
+    const_src = _rewrite_source_standalone(
+        dep_map["experiments.mlwa.constants"].read_text(encoding="utf-8-sig"),
+        drop_main_def=False,
+        drop_if_main=True,
+        strip_master_third_party=True,
+    )
+    sci_const_src, path_const_src = _split_constants_for_sections(const_src)
+
+    parts: List[str] = []
+    emitted: Set[str] = set()
+    for tag, body in cells:
+        if tag == "[embedded-runtime-paths]":
+            parts.append(f"# %%\n{path_const_src}")
+            continue
+        if tag == "[embedded-modules]":
+            for sec_heading, sec_mods in SECTION_GROUPS_06:
+                parts.append(f"# %% [markdown]\n# {sec_heading}\n")
+                for mod_name in sec_mods:
+                    if mod_name not in dep_map:
+                        continue
+                    emitted.add(mod_name)
+                    if mod_name == "experiments.mlwa.constants":
+                        clean_mod = sci_const_src
+                    else:
+                        clean_mod = _rewrite_source_standalone(
+                            dep_map[mod_name].read_text(encoding="utf-8-sig"),
+                            drop_main_def=(mod_name == "experiments.mlwa.plan"),
+                            drop_if_main=True,
+                            strip_master_third_party=True,
+                        )
+                    parts.append(f"# %% [markdown]\n# ### Module `{mod_name}`\n")
+                    parts.append(f"# %%\n{clean_mod}")
+            # Emit any remaining ungrouped transitive deps if added later
+            leftovers = [m for m, _ in deps if m not in emitted]
+            if leftovers:
+                parts.append("# %% [markdown]\n# ### Additional Shared Dependencies\n")
+                for mod_name in leftovers:
+                    clean_mod = _rewrite_source_standalone(
+                        dep_map[mod_name].read_text(encoding="utf-8-sig"),
+                        drop_main_def=(mod_name == "experiments.mlwa.plan"),
+                        drop_if_main=True,
+                        strip_master_third_party=True,
+                    )
+                    parts.append(f"# %% [markdown]\n# ### Module `{mod_name}`\n")
+                    parts.append(f"# %%\n{clean_mod}")
+            continue
+        if tag == "[markdown]":
+            # Drop the placeholder Section 7-11 markdown header right before [embedded-modules]
+            if body.startswith("# ## 7–11. Embedded Domain Modules"):
+                continue
+            parts.append(f"# %% [markdown]\n{body}\n")
+        else:
+            clean_body = _rewrite_source_standalone(body, drop_main_def=False, drop_if_main=False)
+            parts.append(f"# %%\n{clean_body}")
+
+    rendered = "\n".join(parts).rstrip() + "\n"
+    compile(rendered, str(driver_path.name), "exec")
+    return rendered
 
 
 def render_standalone_script(driver_path: Path, repo_root: Path = ROOT) -> str:
@@ -127,9 +272,10 @@ def render_standalone_script(driver_path: Path, repo_root: Path = ROOT) -> str:
         raise ValueError(f"Expected >= 4 percent cells in driver {driver_path}, found {len(cells)}")
 
     deps = resolve_transitive_closure(driver_path, repo_root=repo_root)
+    if any(tag in ("[embedded-runtime-paths]", "[embedded-modules]") for tag, _ in cells):
+        return _render_sectioned_notebook06(driver_path, cells, deps)
 
     parts: List[str] = []
-    # Cell 0: Title markdown + explicit standalone notice
     _, title_body = cells[0]
     parts.append(
         "# %% [markdown]\n"
@@ -139,15 +285,9 @@ def render_standalone_script(driver_path: Path, repo_root: Path = ROOT) -> str:
         "Upload only this `.ipynb` file to Google Colab and run all cells (`Runtime -> Run all`); "
         "no repository clone or zip bundle is required.\n"
     )
-
-    # Cell 1: Placeholder hash (build_notebooks.py updates this atomically)
     parts.append("# %%\nNOTEBOOK_CODE_SHA256 = '0000000000000000000000000000000000000000000000000000000000000000'\n")
-
-    # Cell 2: Colab/local setup & editable runtime parameters (always pure stdlib)
     _, setup_body = cells[2]
     parts.append(f"# %%\n{setup_body}\n")
-
-    # Embedded module cells in topological order
     parts.append(
         "# %% [markdown]\n"
         f"# ## Embedded Standalone Implementation ({len(deps)} self-contained modules)\n"
@@ -162,17 +302,15 @@ def render_standalone_script(driver_path: Path, repo_root: Path = ROOT) -> str:
         parts.append(f"# %% [markdown]\n# ### Module `{mod_name}`\n")
         parts.append(f"# %%\n{clean_mod}")
 
-    # Driver workflow, CLI main(), and notebook/CLI dispatch cells
     parts.append("# %% [markdown]\n# ## Experiment Workflow & Entry Points\n")
-    for is_md, body in cells[3:]:
-        if is_md:
+    for tag, body in cells[3:]:
+        if tag == "[markdown]":
             parts.append(f"# %% [markdown]\n{body}\n")
         else:
             clean_body = _rewrite_source_standalone(body, drop_main_def=False, drop_if_main=False)
             parts.append(f"# %%\n{clean_body}")
 
     rendered = "\n".join(parts).rstrip() + "\n"
-    # Normalize trailing newlines inside lines
     compile(rendered, str(driver_path.name), "exec")
     return rendered
 
@@ -193,7 +331,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not dest.is_file():
                 raise ValueError(f"Missing standalone workflow: {dest}")
             old_src = dest.read_text(encoding="utf-8-sig")
-            # Ignore NOTEBOOK_CODE_SHA256 line because build_notebooks.py populates it
             norm_old = re.sub(r"^NOTEBOOK_CODE_SHA256 = '[0-9a-f]{64}'$", "NOTEBOOK_CODE_SHA256 = '<HASH>'", old_src, flags=re.M)
             norm_new = re.sub(r"^NOTEBOOK_CODE_SHA256 = '[0-9a-f]{64}'$", "NOTEBOOK_CODE_SHA256 = '<HASH>'", new_src, flags=re.M)
             if norm_old != norm_new:

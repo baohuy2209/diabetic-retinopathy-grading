@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import random
 import time
@@ -656,68 +657,163 @@ def run_pilot_profile(
     output_path: Path,
     device: str = "cpu",
     n_profile_steps: int = 4,
+    n_warmup_steps: int = 1,
 ) -> Dict[str, Any]:
-    """Measure step wall time, peak VRAM, and project full campaign budget transparently."""
+    """Measure end-to-end step wall time, valid patches, AMP peak VRAM, and project full budget cleanly."""
+    is_cuda = torch.cuda.is_available() and "cuda" in str(device)
     model = model.to(device)
     model.train()
     opt, _ = build_optimizer_and_scheduler(model, cfg)
-    if torch.cuda.is_available() and "cuda" in str(device):
+    use_amp = (cfg.training.amp_mode != "none") and is_cuda
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    use_scaler = use_amp and (amp_dtype == torch.float16)
+    scaler = torch.amp.GradScaler("cuda" if is_cuda else "cpu", enabled=use_scaler)
+
+    if is_cuda:
         torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
         gpu_name = torch.cuda.get_device_name(0)
     else:
         gpu_name = "CPU"
 
-    step_times: List[float] = []
-    data_times: List[float] = []
-    patch_counts: List[int] = []
-    t_data_start = time.perf_counter()
-    for step_idx, batch in enumerate(loader, start=1):
-        data_times.append(time.perf_counter() - t_data_start)
-        t_step = time.perf_counter()
-        g_img = _normalize_batch_u8(batch["global_img"], device)
-        l_patches = _normalize_batch_u8(batch["local_patches"], device) if batch.get("local_patches") is not None else None
-        if l_patches is not None:
-            patch_counts.append(int(l_patches.shape[1]))
-        targets = batch["label"].to(device).long()
-        opt.zero_grad(set_to_none=True)
-        out = model(g_img, local_patches=l_patches)
-        obj = objective.compute(out, targets, epoch=1)
-        obj.total_loss.backward()
-        opt.step()
-        step_times.append(time.perf_counter() - t_step)
-        if step_idx >= n_profile_steps:
-            break
-        t_data_start = time.perf_counter()
+    try:
+        available_batches = len(loader)
+    except TypeError:
+        available_batches = int(n_profile_steps)
+    total_target_steps = min(int(n_profile_steps), available_batches) if available_batches > 0 else int(n_profile_steps)
+    warmup = min(int(n_warmup_steps), max(0, total_target_steps - 1))
 
-    peak_vram_mb = (
-        float(torch.cuda.max_memory_allocated(device) / (1024**2))
-        if (torch.cuda.is_available() and "cuda" in str(device))
-        else 0.0
-    )
+    compute_times: List[float] = []
+    data_times: List[float] = []
+    step_times: List[float] = []
+    valid_patch_counts: List[float] = []
+    padded_patch_counts: List[float] = []
+    oom_diag: Optional[Dict[str, Any]] = None
+
+    try:
+        t_data_start = time.perf_counter()
+        for step_idx, batch in enumerate(loader, start=1):
+            data_dt = time.perf_counter() - t_data_start
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            t_comp_start = time.perf_counter()
+
+            g_img = _normalize_batch_u8(batch["global_img"], device)
+            l_patches = _normalize_batch_u8(batch["local_patches"], device) if batch.get("local_patches") is not None else None
+            p_mask = batch.get("patch_mask")
+            if p_mask is not None:
+                p_mask = p_mask.to(device)
+            if l_patches is not None:
+                padded_patch_counts.append(float(l_patches.shape[1]))
+                if p_mask is not None:
+                    valid_patch_counts.append(float(p_mask.sum(dim=1).float().mean().item()))
+                else:
+                    valid_patch_counts.append(float(l_patches.shape[1]))
+
+            targets = batch["label"].to(device).long()
+            opt.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast("cuda" if is_cuda else "cpu", dtype=amp_dtype, enabled=use_amp):
+                out = model(g_img, local_patches=l_patches, patch_mask=p_mask)
+                obj = objective.compute(out, targets, epoch=1)
+                loss = obj.total_loss
+
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                if cfg.training.grad_clip > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                if cfg.training.grad_clip > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
+                opt.step()
+
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            comp_dt = time.perf_counter() - t_comp_start
+
+            if step_idx > warmup:
+                data_times.append(data_dt)
+                compute_times.append(comp_dt)
+                step_times.append(data_dt + comp_dt)
+
+            if step_idx >= total_target_steps:
+                break
+            t_data_start = time.perf_counter()
+
+        peak_alloc_mb = float(torch.cuda.max_memory_allocated(device) / (1024**2)) if is_cuda else 0.0
+        peak_res_mb = float(torch.cuda.max_memory_reserved(device) / (1024**2)) if is_cuda else 0.0
+    except torch.cuda.OutOfMemoryError as exc:
+        peak_alloc_mb = float(torch.cuda.max_memory_allocated(device) / (1024**2)) if is_cuda else 0.0
+        peak_res_mb = float(torch.cuda.max_memory_reserved(device) / (1024**2)) if is_cuda else 0.0
+        oom_diag = {
+            "status": "CUDA_OOM",
+            "fold_id": cfg.fold_id,
+            "cohort": cfg.cohort,
+            "batch_size": cfg.training.batch_size,
+            "amp_enabled": use_amp,
+            "amp_dtype": str(amp_dtype) if use_amp else "fp32",
+            "last_padded_patches": padded_patch_counts[-1] if padded_patch_counts else 0.0,
+            "last_valid_patches_mean": valid_patch_counts[-1] if valid_patch_counts else 0.0,
+            "peak_vram_mb": peak_alloc_mb,
+            "peak_vram_reserved_mb": peak_res_mb,
+            "error": str(exc),
+            "note": "Protocol batch size and resolution were NOT silently reduced; consider fallback tier only after explicit decision.",
+        }
+        atomic_write_json(output_path, oom_diag)
+        raise RuntimeError(f"CUDA OutOfMemory during pilot on fold {cfg.fold_id} ({cfg.cohort}): {exc}") from exc
+    finally:
+        del opt, scaler
+        model.to("cpu")
+        del model
+        gc.collect()
+        if is_cuda:
+            torch.cuda.empty_cache()
+
+    mean_data_s = float(np.mean(data_times)) if data_times else 0.0
+    mean_comp_s = float(np.mean(compute_times)) if compute_times else 0.0
     mean_step_s = float(np.mean(step_times)) if step_times else 0.0
+    mean_valid_patches = float(np.mean(valid_patch_counts[warmup:])) if len(valid_patch_counts) > warmup else (float(np.mean(valid_patch_counts)) if valid_patch_counts else 0.0)
+    mean_padded_patches = float(np.mean(padded_patch_counts[warmup:])) if len(padded_patch_counts) > warmup else (float(np.mean(padded_patch_counts)) if padded_patch_counts else 0.0)
+
     steps_per_epoch = max(1, int(np.ceil(n_train_images_full / float(cfg.training.batch_size))))
     est_epoch_s = mean_step_s * steps_per_epoch
     est_run_hours = (est_epoch_s * cfg.training.epochs) / 3600.0
 
     report = {
+        "status": "TEST_ONLY_PILOT" if cfg.is_test_only else "PILOT_PROFILED",
         "measured": {
             "device": gpu_name,
             "fold_id": cfg.fold_id,
             "cohort": cfg.cohort,
+            "config_id": cfg.config_id,
+            "batch_size": cfg.training.batch_size,
+            "amp_enabled": use_amp,
+            "amp_dtype": str(amp_dtype) if use_amp else "fp32",
+            "warmup_steps": warmup,
             "n_profile_steps": len(step_times),
+            "mean_data_seconds": mean_data_s,
+            "mean_compute_seconds": mean_comp_s,
             "mean_step_seconds": mean_step_s,
-            "mean_data_seconds": float(np.mean(data_times)) if data_times else 0.0,
-            "mean_patches_per_image": float(np.mean(patch_counts)) if patch_counts else 0.0,
-            "peak_vram_mb": peak_vram_mb,
+            "mean_valid_patches_per_image": mean_valid_patches,
+            "mean_padded_patches_per_image": mean_padded_patches,
+            "mean_patches_per_image": mean_valid_patches,
+            "peak_vram_mb": peak_alloc_mb,
+            "peak_vram_reserved_mb": peak_res_mb,
         },
         "projected": {
             "is_projection": True,
+            "epochs_projected": cfg.training.epochs,
             "n_train_images_full": int(n_train_images_full),
             "steps_per_epoch": steps_per_epoch,
             "projected_epoch_seconds": est_epoch_s,
             "projected_single_run_hours_at_max_epochs": est_run_hours,
             "projected_72_unit_e2_hours": est_run_hours * 72.0,
             "projected_36_unit_e4_hours": est_run_hours * 36.0,
+            "note": "Runtime projection extrapolated from short pilot steps (data+compute); not a completed training run.",
         },
     }
     atomic_write_json(output_path, report)

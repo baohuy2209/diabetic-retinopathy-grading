@@ -26,6 +26,8 @@ from experiments.mlwa.data_contract import (
     build_natural_source_train,
     normalize_manifest_df,
     object_hash,
+    read_manifest,
+    verify_images_readable,
 )
 from experiments.mlwa.models_adapters import JournalGradingModel
 from experiments.mlwa.objectives import JournalObjective
@@ -246,19 +248,39 @@ def prepare_real_fold_loaders(
     cfg: JournalExperimentConfig,
     batch_size: Optional[int] = None,
     num_workers: int = 0,
+    pin_memory: bool = False,
+    patient_map: Optional[Path] = None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader, np.ndarray, Dict[str, str], torch.Generator]:
     """Prepare source_train, source_val, and held-out target DataLoaders from verified manifests."""
     fold_id = cfg.fold_id
     cohort = cfg.cohort
-    nat_tr_df, _ = build_natural_source_train(folds_dir, fold_id, images_root=images_root)
-    va_df = normalize_manifest_df(pd.read_csv(folds_dir / f"fold_{fold_id}_{cohort}_val.csv", dtype=str), images_root=images_root)
-    te_df = normalize_manifest_df(pd.read_csv(folds_dir / f"fold_{fold_id}_{cohort}_test.csv", dtype=str), images_root=images_root)
+    nat_tr_df, _ = build_natural_source_train(
+        folds_dir, fold_id, patient_map=patient_map, images_root=images_root
+    )
+    va_df = read_manifest(
+        folds_dir / f"fold_{fold_id}_{cohort}_val.csv",
+        images_root=images_root,
+        patient_map=patient_map,
+        verify_files=True,
+    )
+    te_df = read_manifest(
+        folds_dir / f"fold_{fold_id}_{cohort}_test.csv",
+        images_root=images_root,
+        patient_map=patient_map,
+        verify_files=True,
+    )
 
     natural_counts = np.array([(nat_tr_df["y_true"] == k).sum() for k in range(5)], dtype=np.int64)
     if cfg.training.sampling_policy == "quota_balanced":
-        tr_df = normalize_manifest_df(pd.read_csv(folds_dir / f"fold_{fold_id}_{cohort}_train.csv", dtype=str), images_root=images_root)
+        tr_df = read_manifest(
+            folds_dir / f"fold_{fold_id}_{cohort}_train.csv",
+            images_root=images_root,
+            patient_map=patient_map,
+            verify_files=True,
+        )
     else:
         tr_df = nat_tr_df
+        verify_images_readable(tr_df, check_decode=False)
 
     bs = batch_size or cfg.training.batch_size
     streams = RNGStreams.from_seed_train(cfg.seeds.seed_train)
@@ -268,9 +290,17 @@ def prepare_real_fold_loaders(
     ds_va = ManifestDualBranchAdapter(va_df, split="eval")
     ds_te = ManifestDualBranchAdapter(te_df, split="eval")
 
-    tr_loader = DataLoader(ds_tr, batch_size=bs, shuffle=True, generator=gen, num_workers=num_workers, collate_fn=pad_collate_fn)
-    va_loader = DataLoader(ds_va, batch_size=bs, shuffle=False, num_workers=num_workers, collate_fn=pad_collate_fn)
-    te_loader = DataLoader(ds_te, batch_size=bs, shuffle=False, num_workers=num_workers, collate_fn=pad_collate_fn)
+    dl_kwargs: Dict[str, Any] = {
+        "num_workers": int(num_workers),
+        "pin_memory": bool(pin_memory),
+        "collate_fn": pad_collate_fn,
+    }
+    if int(num_workers) > 0:
+        dl_kwargs["persistent_workers"] = True
+
+    tr_loader = DataLoader(ds_tr, batch_size=bs, shuffle=True, generator=gen, **dl_kwargs)
+    va_loader = DataLoader(ds_va, batch_size=bs, shuffle=False, **dl_kwargs)
+    te_loader = DataLoader(ds_te, batch_size=bs, shuffle=False, **dl_kwargs)
 
     hashes = {
         "source_train": object_hash(tr_df["image_key"].tolist()),
@@ -278,3 +308,78 @@ def prepare_real_fold_loaders(
         "target": object_hash(te_df["image_key"].tolist()),
     }
     return tr_loader, va_loader, te_loader, natural_counts, hashes, gen
+
+
+def run_real_dataloader_sanity_check(
+    folds_dir: Path,
+    images_root: Path,
+    folds: Sequence[int] = (4, 1),
+    batch_size: int = 4,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+    patient_map: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Inspect one real batch per fold to confirm tensor geometry, labels, patch masks, and paths."""
+    reports: List[Dict[str, Any]] = []
+    for fid in folds:
+        cohort = CANONICAL_FOLD_TO_COHORT[fid]
+        cfg = JournalExperimentConfig(
+            run_id="dataloader_sanity_check",
+            experiment="PILOT",
+            config_id="E2_D_clm_cloglog_nll_qwk",
+            fold_id=fid,
+            cohort=cohort,
+            seeds=SeedConfig(seed_train=0),
+            model=ModelSpec(head_type="clm", clm_link="cloglog", pretrained=False),
+            objective=ObjectiveSpec(objective_id="clm_nll_qwk", use_qwk=True, target_qwk_weight=0.4, qwk_warmup_epochs=15),
+            training=TrainingSpec(epochs=30, batch_size=batch_size, amp_mode="none"),
+        )
+        tr_loader, _, _, nat_counts, hashes, _ = prepare_real_fold_loaders(
+            folds_dir=folds_dir,
+            images_root=images_root,
+            cfg=cfg,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            patient_map=patient_map,
+        )
+        batch = next(iter(tr_loader))
+        g_img = batch["global_img"]
+        l_patches = batch["local_patches"]
+        p_mask = batch["patch_mask"]
+        labels = batch["label"]
+
+        if g_img.ndim != 4 or g_img.shape[1:] != (3, 512, 512) or g_img.dtype != torch.uint8:
+            raise ValueError(f"Unexpected global_img tensor: shape={tuple(g_img.shape)}, dtype={g_img.dtype}")
+        if l_patches.ndim != 5 or l_patches.shape[2:] != (3, 128, 128) or l_patches.dtype != torch.uint8:
+            raise ValueError(f"Unexpected local_patches tensor: shape={tuple(l_patches.shape)}, dtype={l_patches.dtype}")
+        if p_mask.ndim != 2 or p_mask.shape != l_patches.shape[:2] or p_mask.dtype != torch.bool:
+            raise ValueError(f"Unexpected patch_mask tensor: shape={tuple(p_mask.shape)}, dtype={p_mask.dtype}")
+        if not (p_mask.sum(dim=1) >= 1).all():
+            raise ValueError(f"Fold {fid} batch contains image with zero valid MIL patches.")
+        if not ((labels >= 0) & (labels <= 4)).all():
+            raise ValueError(f"Fold {fid} batch contains label outside 0..4: {labels.tolist()}")
+
+        valid_per_img = p_mask.sum(dim=1).tolist()
+        tr_df = tr_loader.dataset.df
+        key_to_path = dict(zip(tr_df["image_key"].astype(str), tr_df["runtime_path"].astype(str)))
+        sample_paths = [key_to_path[k] for k in batch["image_key"][:2] if k in key_to_path]
+
+        reports.append(
+            {
+                "fold_id": fid,
+                "cohort": cohort,
+                "global_img_shape": list(g_img.shape),
+                "global_img_dtype": str(g_img.dtype),
+                "local_patches_shape": list(l_patches.shape),
+                "local_patches_dtype": str(l_patches.dtype),
+                "patch_mask_shape": list(p_mask.shape),
+                "valid_patches_per_image": [int(x) for x in valid_per_img],
+                "padded_patch_slots": int(l_patches.shape[1]),
+                "batch_labels": [int(x) for x in labels.tolist()],
+                "natural_source_train_counts": [int(x) for x in nat_counts.tolist()],
+                "sample_resolved_paths": sample_paths,
+                "source_train_hash": hashes["source_train"],
+            }
+        )
+    return {"status": "SANITY_OK", "folds_checked": list(folds), "batches": reports}

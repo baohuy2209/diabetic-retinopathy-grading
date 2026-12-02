@@ -4,7 +4,7 @@
 # > **Standalone Single-File Notebook**: All required modules are embedded directly below. Upload only this `.ipynb` file to Google Colab and run all cells (`Runtime -> Run all`); no repository clone or zip bundle is required.
 
 # %%
-NOTEBOOK_CODE_SHA256 = '97b4c6dc8fce17d86749d5aa7e3dee805d1993544dfd5b2c7de766ba19d602c8'
+NOTEBOOK_CODE_SHA256 = '58d349f16217ea53cb1eb00edfafae3c075ec6c6948b09067b9eabdfe96cf5d4'
 
 # %%
 import os
@@ -67,8 +67,9 @@ if __name__ == '__main__' and _running_in_notebook():
 
 
 import os
+import sys
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 COHORT_ORDER: Tuple[str, ...] = ("aptos", "idrid", "messidor2", "ddr", "eyepacs", "deepdrid")
 CANONICAL_FOLD_TO_COHORT: Dict[int, str] = {i: c for i, c in enumerate(COHORT_ORDER)}
@@ -147,11 +148,20 @@ REQUIRED_PREDICTION_COLUMNS: Tuple[str, ...] = (
 )
 
 
-def find_repo_root(start: Optional[Path] = None) -> Path:
-    """Locate repository root cleanly without hardcoded external Windows paths."""
+def is_colab_runtime() -> bool:
+    """Detect Google Colab runtime cleanly via environment markers or loaded module."""
+    return (
+        "COLAB_RELEASE_TAG" in os.environ
+        or "COLAB_BACKEND_VERSION" in os.environ
+        or "google.colab" in sys.modules
+    )
+
+
+def find_optional_repo_root(start: Optional[Path] = None) -> Optional[Path]:
+    """Return optional source repository root ONLY if pyproject.toml and experiments/mlwa/ exist."""
     cands = []
     if start is not None:
-        cands.append(Path(start).resolve())
+        cands.append(Path(start).expanduser().resolve())
     cands.append(Path.cwd().resolve())
     if "__file__" in globals():
         cands.append(Path(__file__).resolve().parents[2])
@@ -159,38 +169,178 @@ def find_repo_root(start: Optional[Path] = None) -> Path:
         for cur in (base, *base.parents):
             if (cur / "pyproject.toml").is_file() and (cur / "experiments" / "mlwa").is_dir():
                 return cur
+    return None
+
+
+def find_repo_root(start: Optional[Path] = None) -> Path:
+    """Locate optional repo root without silently discarding an explicit research root."""
+    repo = find_optional_repo_root(start)
+    if repo is not None:
+        return repo
+    if start is not None:
+        return Path(start).expanduser().resolve()
     if "__file__" in globals():
         return Path(__file__).resolve().parents[2]
     return Path.cwd().resolve()
 
 
-def resolve_runtime_paths(repo_root: Optional[Path] = None) -> Dict[str, Path]:
-    """Resolve portable DR_* paths for local and Google Colab sessions."""
-    root = find_repo_root(repo_root)
-    dr_root = Path(os.environ.get("DR_ROOT", str(root))).expanduser().resolve()
-    inputs = Path(os.environ.get("DR_INPUTS", str(dr_root / "inputs"))).expanduser().resolve()
-    outputs_base = Path(os.environ.get("DR_JOURNAL_OUTPUTS", os.environ.get("DR_OUTPUTS", str(dr_root / "outputs")))).expanduser().resolve()
-    work = Path(os.environ.get("DR_WORK", str(dr_root / "work"))).expanduser().resolve()
+def _pick_env_or_override(
+    explicit_value: Optional[Any],
+    env_names: Tuple[str, ...],
+    default_value: Optional[Path],
+) -> Optional[Path]:
+    if explicit_value is not None:
+        return Path(explicit_value).expanduser().resolve()
+    for env_name in env_names:
+        val = os.environ.get(env_name)
+        if val:
+            return Path(val).expanduser().resolve()
+    return default_value.expanduser().resolve() if default_value is not None else None
 
-    images = Path(os.environ.get("DR_IMAGES", str(inputs / "native_cropped"))).expanduser().resolve()
-    folds = Path(os.environ.get("DR_FOLDS", str(inputs / "lodo_folds"))).expanduser().resolve()
-    checkpoints = Path(os.environ.get("DR_CHECKPOINTS", str(inputs / "checkpoints"))).expanduser().resolve()
-    pooled_ckpts = Path(os.environ.get("DR_POOLED_CHECKPOINTS", str(inputs / "checkpoints_head_ablation"))).expanduser().resolve()
-    pooled_meta = Path(os.environ.get("DR_POOLED_METADATA", str(inputs / "hybrid"))).expanduser().resolve()
-    p0_run = Path(os.environ.get("DR_P0_RUN", str(root / "result" / "p0_fp32_main_lodo_v1"))).expanduser().resolve()
+
+def resolve_runtime_paths(
+    repo_root: Optional[Path] = None,
+    *,
+    in_colab: Optional[bool] = None,
+    explicit_overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve portable runtime paths using Notebook 00 Colab/Drive defaults and strict precedence.
+
+    Precedence for every path:
+      1. Explicit non-None override in ``explicit_overrides`` (or ``repo_root`` when repo is absent).
+      2. Corresponding ``DR_*`` environment variable.
+      3. Google Colab / Notebook 00 defaults (``/content/drive/MyDrive/dr_thesis``, ``/content/dr_thesis_work``)
+         when running in Colab, or current local root otherwise.
+    """
+    ovr = explicit_overrides or {}
+    colab = is_colab_runtime() if in_colab is None else bool(in_colab)
+    optional_repo = find_optional_repo_root(repo_root)
+
+    default_thesis_root = (
+        Path("/content/drive/MyDrive/dr_thesis")
+        if colab
+        else (Path(repo_root).expanduser().resolve() if repo_root is not None else (optional_repo or Path.cwd().resolve()))
+    )
+    dr_root = _pick_env_or_override(
+        ovr.get("dr_root") if ovr.get("dr_root") is not None else ovr.get("thesis_root"),
+        ("DR_ROOT", "DR_THESIS_ROOT"),
+        default_thesis_root,
+    )
+    assert dr_root is not None
+
+    inputs = _pick_env_or_override(ovr.get("inputs"), ("DR_INPUTS",), dr_root / "inputs")
+    assert inputs is not None
+    outputs_base = _pick_env_or_override(ovr.get("outputs"), ("DR_OUTPUTS",), dr_root / "outputs")
+    assert outputs_base is not None
+    default_work = Path("/content/dr_thesis_work") if colab else (dr_root / "work")
+    work = _pick_env_or_override(ovr.get("work"), ("DR_WORK",), default_work)
+    assert work is not None
+
+    # Asset defaults compatible with Notebook 00 (supporting both ZIP archives and directories)
+    img_zip_cand = inputs / "native_cropped.zip"
+    img_dir_cand = inputs / "native_cropped"
+    default_images = img_zip_cand if (img_zip_cand.is_file() or colab or not img_dir_cand.is_dir()) else img_dir_cand
+    images = _pick_env_or_override(
+        ovr.get("images") if ovr.get("images") is not None else ovr.get("image_source"),
+        ("DR_IMAGES", "DR_IMAGE_SOURCE"),
+        default_images,
+    )
+    assert images is not None
+
+    fold_dir_cand = inputs / "lodo_folds"
+    fold_zip_cand = inputs / "lodo_folds.zip"
+    default_folds = fold_zip_cand if (not fold_dir_cand.is_dir() and fold_zip_cand.is_file()) else fold_dir_cand
+    folds = _pick_env_or_override(
+        ovr.get("folds") if ovr.get("folds") is not None else ovr.get("fold_source"),
+        ("DR_FOLDS", "DR_FOLD_SOURCE"),
+        default_folds,
+    )
+    assert folds is not None
+
+    ckpt_zip_cand = inputs / "checkpoints.zip"
+    ckpt_dir_cand = inputs / "checkpoints"
+    default_ckpts = ckpt_zip_cand if (ckpt_zip_cand.is_file() or colab or not ckpt_dir_cand.is_dir()) else ckpt_dir_cand
+    checkpoints = _pick_env_or_override(
+        ovr.get("checkpoints") if ovr.get("checkpoints") is not None else ovr.get("checkpoint_source"),
+        ("DR_CHECKPOINTS", "DR_CHECKPOINT_SOURCE"),
+        default_ckpts,
+    )
+    assert checkpoints is not None
+
+    reference_path = _pick_env_or_override(
+        ovr.get("reference_path"),
+        ("DR_REFERENCE",),
+        inputs / "reference" / "lodo_summary_with_calibrated_screening.json",
+    )
+    patient_map = _pick_env_or_override(ovr.get("patient_map"), ("DR_PATIENT_MAP",), None)
+    pooled_ckpts = _pick_env_or_override(ovr.get("pooled_checkpoints"), ("DR_POOLED_CHECKPOINTS",), inputs / "checkpoints_head_ablation")
+    pooled_meta = _pick_env_or_override(ovr.get("pooled_metadata"), ("DR_POOLED_METADATA",), inputs / "hybrid")
+
+    p0_run_id = str(ovr.get("p0_run_id") or os.environ.get("DR_P0_ID", "p0_thesis_fp32"))
+    default_p0_colab = outputs_base / "mlwa" / p0_run_id
+    repo_p0_cand = (optional_repo / "result" / "p0_fp32_main_lodo_v1") if optional_repo is not None else None
+    if ovr.get("p0_run") is not None:
+        p0_run = Path(ovr["p0_run"]).expanduser().resolve()
+    elif os.environ.get("DR_P0_RUN"):
+        p0_run = Path(os.environ["DR_P0_RUN"]).expanduser().resolve()
+    elif ovr.get("p0_run_id") or os.environ.get("DR_P0_ID") or default_p0_colab.exists() or colab or repo_p0_cand is None:
+        p0_run = default_p0_colab.resolve()
+    elif repo_p0_cand.is_dir():
+        p0_run = repo_p0_cand.resolve()
+    else:
+        p0_run = default_p0_colab.resolve()
+
+    if ovr.get("journal_outputs_root") is not None:
+        journal_outputs_root = Path(ovr["journal_outputs_root"]).expanduser().resolve()
+    elif os.environ.get("DR_JOURNAL_OUTPUTS"):
+        journal_outputs_root = Path(os.environ["DR_JOURNAL_OUTPUTS"]).expanduser().resolve()
+    else:
+        journal_outputs_root = (outputs_base / "mlwa_journal").resolve()
+
+    if ovr.get("journal_output") is not None:
+        journal_output = Path(ovr["journal_output"]).expanduser().resolve()
+    else:
+        journal_output = (journal_outputs_root / "06_preflight_and_pilot").resolve()
+
+    plan_candidates = [dr_root / "docs" / "mlwa" / "analysis_plan.md", inputs / "analysis_plan.md"]
+    if optional_repo is not None:
+        plan_candidates.append(optional_repo / "docs" / "mlwa" / "analysis_plan.md")
+    default_plan = next((p for p in plan_candidates if p.is_file()), dr_root / "docs" / "mlwa" / "analysis_plan.md")
+    plan_path = _pick_env_or_override(ovr.get("plan_path"), ("DR_PLAN_PATH",), default_plan)
+    assert plan_path is not None
+    default_lock = plan_path.with_name("analysis_plan.lock.json")
+    plan_lock_path = _pick_env_or_override(ovr.get("plan_lock_path"), ("DR_PLAN_LOCK_PATH",), default_lock)
+
+    image_root_override = _pick_env_or_override(ovr.get("image_root_override"), ("DR_IMAGE_ROOT_OVERRIDE",), None)
+    manifest_root_override = _pick_env_or_override(ovr.get("manifest_root_override"), ("DR_MANIFEST_ROOT_OVERRIDE",), None)
 
     return {
-        "repo_root": root,
+        "in_colab": colab,
+        "optional_repo_root": optional_repo,
+        "repo_root": optional_repo if optional_repo is not None else dr_root,
         "dr_root": dr_root,
+        "thesis_root": dr_root,
         "inputs": inputs,
         "outputs": outputs_base,
         "work": work,
         "images": images,
+        "image_source": images,
         "folds": folds,
+        "fold_source": folds,
         "checkpoints": checkpoints,
+        "checkpoint_source": checkpoints,
+        "reference_path": reference_path,
+        "patient_map": patient_map,
         "pooled_checkpoints": pooled_ckpts,
         "pooled_metadata": pooled_meta,
+        "p0_run_id": p0_run_id,
         "p0_run": p0_run,
+        "journal_outputs_root": journal_outputs_root,
+        "journal_output": journal_output,
+        "plan_path": plan_path,
+        "plan_lock_path": plan_lock_path,
+        "image_root_override": image_root_override,
+        "manifest_root_override": manifest_root_override,
     }
 
 # %% [markdown]
@@ -2295,6 +2445,116 @@ def verify_frozen_plan(
         )
     return lock
 
+
+def inspect_analysis_plan_status(
+    plan_path: Optional[Path],
+    lock_path: Optional[Path],
+) -> Dict[str, Any]:
+    """Read-only, non-throwing inspection of analysis plan and freeze lock (never auto-freezes/edits)."""
+    if plan_path is None:
+        return {
+            "status": "MISSING_PLAN",
+            "frozen_verified": False,
+            "plan_path": None,
+            "lock_path": str(lock_path) if lock_path is not None else None,
+            "plan_sha256": None,
+            "lock_sha256": None,
+            "protocol_id": None,
+            "reason": "No analysis_plan.md path configured.",
+        }
+    plan_p = Path(plan_path).expanduser().resolve()
+    lock_p = Path(lock_path).expanduser().resolve() if lock_path is not None else None
+    if not plan_p.is_file():
+        return {
+            "status": "MISSING_PLAN",
+            "frozen_verified": False,
+            "plan_path": str(plan_p),
+            "lock_path": str(lock_p) if lock_p is not None else None,
+            "plan_sha256": None,
+            "lock_sha256": None,
+            "protocol_id": None,
+            "reason": f"Analysis plan file not found: {plan_p}",
+        }
+
+    text = plan_p.read_text(encoding="utf-8")
+    meta = _parse_plan_metadata(text)
+    actual_sha = compute_plan_sha256(plan_p)
+    plan_status = meta.get("status", "UNKNOWN").upper()
+    protocol_id = meta.get("protocol_id", "mlwa_journal_v1")
+
+    if plan_status != "FROZEN":
+        return {
+            "status": "DRAFT_UNFROZEN" if plan_status == "DRAFT" else f"UNFROZEN_{plan_status}",
+            "frozen_verified": False,
+            "plan_path": str(plan_p),
+            "lock_path": str(lock_p) if lock_p is not None else None,
+            "plan_sha256": actual_sha,
+            "lock_sha256": None,
+            "protocol_id": protocol_id,
+            "reason": f"Plan status is '{plan_status}', not FROZEN.",
+        }
+
+    if lock_p is None or not lock_p.is_file():
+        return {
+            "status": "LOCK_MISSING",
+            "frozen_verified": False,
+            "plan_path": str(plan_p),
+            "lock_path": str(lock_p) if lock_p is not None else None,
+            "plan_sha256": actual_sha,
+            "lock_sha256": None,
+            "protocol_id": protocol_id,
+            "reason": f"Frozen plan lock file missing: {lock_p}",
+        }
+
+    try:
+        lock = json.loads(lock_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "status": "INVALID_LOCK",
+            "frozen_verified": False,
+            "plan_path": str(plan_p),
+            "lock_path": str(lock_p),
+            "plan_sha256": actual_sha,
+            "lock_sha256": None,
+            "protocol_id": protocol_id,
+            "reason": f"Malformed lock JSON: {exc}",
+        }
+
+    if lock.get("status") != "FROZEN":
+        return {
+            "status": "INVALID_LOCK",
+            "frozen_verified": False,
+            "plan_path": str(plan_p),
+            "lock_path": str(lock_p),
+            "plan_sha256": actual_sha,
+            "lock_sha256": lock.get("plan_sha256"),
+            "protocol_id": lock.get("protocol_id", protocol_id),
+            "reason": f"Lock file status is '{lock.get('status')}', expected FROZEN.",
+        }
+
+    if lock.get("plan_sha256") != actual_sha:
+        return {
+            "status": "DIGEST_MISMATCH",
+            "frozen_verified": False,
+            "plan_path": str(plan_p),
+            "lock_path": str(lock_p),
+            "plan_sha256": actual_sha,
+            "lock_sha256": lock.get("plan_sha256"),
+            "protocol_id": lock.get("protocol_id", protocol_id),
+            "reason": "analysis_plan.md digest differs from analysis_plan.lock.json.",
+        }
+
+    return {
+        "status": "FROZEN_VERIFIED",
+        "frozen_verified": True,
+        "plan_path": str(plan_p),
+        "lock_path": str(lock_p),
+        "plan_sha256": actual_sha,
+        "lock_sha256": lock.get("plan_sha256"),
+        "protocol_id": lock.get("protocol_id", protocol_id),
+        "reason": "Frozen plan and SHA-256 lock verified.",
+    }
+
 # %% [markdown]
 # ### Module `data.fov`
 
@@ -3276,7 +3536,7 @@ class FundusDualBranchDataset(Dataset):
 # ### Module `experiments.mlwa.data_contract`
 
 # %%
-"""Data, manifest, image-identity, P0 cache, and prediction schema contracts."""
+"""Data, manifest, image-identity, archive staging, P0 cache, and prediction schema contracts."""
 
 
 import hashlib
@@ -3291,6 +3551,14 @@ from uuid import uuid4
 import cv2
 import numpy as np
 import pandas as pd
+from tqdm.auto import tqdm
+
+
+CANONICAL_MANIFEST_FILENAMES: Tuple[str, ...] = tuple(
+    f"fold_{fold_id}_{cohort}_{suffix}.csv"
+    for fold_id, cohort in CANONICAL_FOLD_TO_COHORT.items()
+    for suffix in ("train", "val", "test")
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -3320,7 +3588,12 @@ def atomic_write_json(path: Path, value: Any) -> None:
 
 
 def relative_image_path(value: str) -> str:
-    parts = PurePosixPath(str(value).replace("\\", "/")).parts
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        raise ValueError("Missing image path entry in manifest.")
+    raw_str = str(value).strip()
+    if not raw_str or raw_str.lower() == "nan":
+        raise ValueError(f"Empty image path entry in manifest: {value!r}")
+    parts = PurePosixPath(raw_str.replace("\\", "/")).parts
     lower = [p.lower() for p in parts]
     if "native_cropped" in lower:
         parts = parts[lower.index("native_cropped") + 1 :]
@@ -3329,14 +3602,98 @@ def relative_image_path(value: str) -> str:
     return PurePosixPath(*parts).as_posix()
 
 
-def stage_archive_safe(source: Path, workspace: Path) -> Path:
-    """Safely extract an immutable ZIP to a keyed local folder or return an existing directory."""
-    source = Path(source).expanduser().resolve(strict=True)
-    if source.is_dir():
-        return source
-    with zipfile.ZipFile(source) as archive:
+def _check_disk_space(dest_parent: Path, needed_bytes: int, label: str) -> None:
+    dest_parent = Path(dest_parent)
+    dest_parent.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(dest_parent).free
+    required_with_margin = int(needed_bytes * 1.05)
+    if free_bytes < required_with_margin:
+        raise OSError(
+            f"Insufficient disk space in {dest_parent} to stage {label}: "
+            f"need {required_with_margin / (1024**3):.2f} GiB (including 5% margin), "
+            f"available {free_bytes / (1024**3):.2f} GiB."
+        )
+
+
+def stage_asset_with_provenance(
+    source: Path,
+    workspace: Path,
+    *,
+    stage_dir_to_ssd: bool = False,
+    show_progress: bool = True,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Stage a ZIP archive (or optional directory) onto local SSD with integrity & cache reuse."""
+    src_path = Path(source).expanduser().resolve(strict=True)
+    ws_path = Path(workspace).expanduser().resolve()
+
+    if src_path.is_dir():
+        if not stage_dir_to_ssd:
+            return src_path, {
+                "source_path": str(src_path),
+                "source_type": "directory",
+                "staged_path": str(src_path),
+                "staged_to_ssd": False,
+                "reused_cache": True,
+                "archive_index_sha256": None,
+                "uncompressed_bytes": None,
+            }
+
+        rel_entries: List[Tuple[str, int]] = []
+        total_bytes = 0
+        for p in sorted(src_path.rglob("*")):
+            if p.is_file():
+                sz = int(p.stat().st_size)
+                rel_entries.append((p.relative_to(src_path).as_posix(), sz))
+                total_bytes += sz
+        key = object_hash(rel_entries)
+        target = ws_path / f"{src_path.name}_{key[:16]}"
+        ready = target / ".archive-complete"
+        if ready.is_file() and ready.read_text(encoding="utf-8").strip() == key:
+            all_ok = all((target / rel).is_file() and (target / rel).stat().st_size == sz for rel, sz in rel_entries)
+            if all_ok:
+                return target, {
+                    "source_path": str(src_path),
+                    "source_type": "directory",
+                    "staged_path": str(target),
+                    "staged_to_ssd": True,
+                    "reused_cache": True,
+                    "archive_index_sha256": key,
+                    "uncompressed_bytes": total_bytes,
+                }
+            shutil.rmtree(target, ignore_errors=True)
+
+        _check_disk_space(ws_path, total_bytes, src_path.name)
+        temp = target.with_name(f"{target.name}.{uuid4().hex}.partial")
+        temp.mkdir(parents=True, exist_ok=True)
+        try:
+            iterator = tqdm(rel_entries, desc=f"Staging {src_path.name}", disable=not show_progress)
+            for rel, _ in iterator:
+                dst = temp.joinpath(*PurePosixPath(rel).parts)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_path / rel, dst)
+            (temp / ".archive-complete").write_text(key, encoding="utf-8")
+            try:
+                temp.rename(target)
+            except OSError:
+                if not ready.is_file() or ready.read_text(encoding="utf-8").strip() != key:
+                    raise
+        finally:
+            if temp.exists():
+                shutil.rmtree(temp, ignore_errors=True)
+        return target, {
+            "source_path": str(src_path),
+            "source_type": "directory",
+            "staged_path": str(target),
+            "staged_to_ssd": True,
+            "reused_cache": False,
+            "archive_index_sha256": key,
+            "uncompressed_bytes": total_bytes,
+        }
+
+    with zipfile.ZipFile(src_path) as archive:
         entries = archive.infolist()
         seen = set()
+        needed = 0
         for info in entries:
             name = info.filename.replace("\\", "/")
             rel = PurePosixPath(name)
@@ -3346,18 +3703,41 @@ def stage_archive_safe(source: Path, workspace: Path) -> Path:
             if name.casefold() in seen:
                 raise ValueError(f"Duplicate ZIP member path: {info.filename}")
             seen.add(name.casefold())
+            if not info.is_dir():
+                needed += int(info.file_size)
 
         index = [(m.filename, m.file_size, m.CRC) for m in entries]
         key = object_hash(index)
-        target = Path(workspace) / f"{source.stem}_{key[:16]}"
+        target = ws_path / f"{src_path.stem}_{key[:16]}"
         ready = target / ".archive-complete"
         if ready.is_file() and ready.read_text(encoding="utf-8").strip() == key:
-            return target
+            # Verify no member is missing or truncated before reusing cached extraction
+            intact = all(
+                m.is_dir()
+                or (
+                    target.joinpath(*PurePosixPath(m.filename.replace("\\", "/")).parts).is_file()
+                    and target.joinpath(*PurePosixPath(m.filename.replace("\\", "/")).parts).stat().st_size == m.file_size
+                )
+                for m in entries
+            )
+            if intact:
+                return target, {
+                    "source_path": str(src_path),
+                    "source_type": "zip",
+                    "staged_path": str(target),
+                    "staged_to_ssd": True,
+                    "reused_cache": True,
+                    "archive_index_sha256": key,
+                    "uncompressed_bytes": needed,
+                }
+            shutil.rmtree(target, ignore_errors=True)
 
+        _check_disk_space(ws_path, needed, src_path.name)
         temp = target.with_name(f"{target.name}.{uuid4().hex}.partial")
         temp.mkdir(parents=True, exist_ok=True)
         try:
-            for m in entries:
+            iterator = tqdm(entries, desc=f"Extracting {src_path.name}", disable=not show_progress)
+            for m in iterator:
                 parts = PurePosixPath(m.filename.replace("\\", "/")).parts
                 dest = temp.joinpath(*parts)
                 if not dest.resolve().is_relative_to(temp.resolve()):
@@ -3367,7 +3747,7 @@ def stage_archive_safe(source: Path, workspace: Path) -> Path:
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(m) as src, dest.open("wb") as dst:
-                        shutil.copyfileobj(src, dst, 2**20)
+                        shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
             (temp / ".archive-complete").write_text(key, encoding="utf-8")
             try:
                 temp.rename(target)
@@ -3376,14 +3756,113 @@ def stage_archive_safe(source: Path, workspace: Path) -> Path:
                     raise
         finally:
             if temp.exists():
-                shutil.rmtree(temp)
-    return target
+                shutil.rmtree(temp, ignore_errors=True)
+
+    return target, {
+        "source_path": str(src_path),
+        "source_type": "zip",
+        "staged_path": str(target),
+        "staged_to_ssd": True,
+        "reused_cache": False,
+        "archive_index_sha256": key,
+        "uncompressed_bytes": needed,
+    }
+
+
+def stage_archive_safe(
+    source: Path,
+    workspace: Path,
+    *,
+    stage_dir_to_ssd: bool = False,
+    show_progress: bool = False,
+) -> Path:
+    """Safely extract an immutable ZIP to a keyed local folder or return an existing directory."""
+    staged, _ = stage_asset_with_provenance(
+        source,
+        workspace,
+        stage_dir_to_ssd=stage_dir_to_ssd,
+        show_progress=show_progress,
+    )
+    return staged
+
+
+def containing(root: Path, filename: str) -> Path:
+    """Locate the unique parent directory below ``root`` containing ``filename`` (Notebook 00 helper)."""
+    root = Path(root).expanduser().resolve()
+    if (root / filename).is_file():
+        return root
+    matches = sorted(root.rglob(filename))
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one '{filename}' below {root}, found {len(matches)}: {matches[:5]}")
+    return matches[0].parent
+
+
+def discover_manifest_root(
+    staged_fold_dir: Path,
+    manifest_root_override: Optional[Path] = None,
+) -> Path:
+    """Locate and verify all 18 canonical LODO manifest files across folds 0..5."""
+    root = (
+        Path(manifest_root_override).expanduser().resolve(strict=True)
+        if manifest_root_override is not None
+        else containing(staged_fold_dir, "fold_0_aptos_train.csv")
+    )
+    missing = [name for name in CANONICAL_MANIFEST_FILENAMES if not (root / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Manifest directory {root} is missing {len(missing)} canonical LODO files: {missing[:6]}"
+        )
+    return root
+
+
+def find_unique_root(extracted: Path, required_relpaths: Sequence[str]) -> Path:
+    """Discover the unique root directory under ``extracted`` containing all ``required_relpaths``."""
+    extracted = Path(extracted).expanduser().resolve()
+    if not required_relpaths:
+        raise ValueError("Cannot discover image root from an empty relative-path list.")
+    normalized = [PurePosixPath(str(rel).replace("\\", "/")) for rel in required_relpaths]
+    probe = normalized[0]
+
+    candidate_roots: List[Path] = [extracted, extracted / "native_cropped"]
+    for p in extracted.rglob(probe.name):
+        root = p
+        for _ in probe.parts:
+            root = root.parent
+        candidate_roots.append(root)
+
+    seen_str = set()
+    valid_candidates: List[Path] = []
+    for cand in candidate_roots:
+        resolved = cand.resolve()
+        key = str(resolved)
+        if key in seen_str or not resolved.is_dir():
+            continue
+        seen_str.add(key)
+        if all(resolved.joinpath(*rel.parts).is_file() for rel in normalized):
+            valid_candidates.append(resolved)
+
+    if len(valid_candidates) != 1:
+        raise ValueError(
+            f"Expected one unique image root below {extracted} containing {len(normalized)} required files; "
+            f"found {len(valid_candidates)}: {[str(c) for c in valid_candidates[:5]]}. "
+            "Set DR_IMAGE_ROOT_OVERRIDE / IMAGE_ROOT_OVERRIDE if needed."
+        )
+    return valid_candidates[0]
+
+
+def _check_non_empty_column(df: pd.DataFrame, col: str, context: str) -> None:
+    if df[col].isna().any():
+        raise ValueError(f"Manifest column '{col}' contains missing/NaN values in {context}.")
+    stripped = df[col].astype(str).str.strip()
+    if (stripped == "").any() or (stripped.str.lower() == "nan").any():
+        raise ValueError(f"Manifest column '{col}' contains empty/invalid string identifiers in {context}.")
 
 
 def normalize_manifest_df(
     df: pd.DataFrame,
     patient_map: Optional[Path] = None,
     images_root: Optional[Path] = None,
+    context: str = "manifest",
 ) -> pd.DataFrame:
     """Attach canonical image_key, grouping/patient_key, and identity status cleanly."""
     out = df.copy()
@@ -3397,7 +3876,12 @@ def normalize_manifest_df(
     if cohort_col is None:
         raise ValueError("Manifest missing cohort column ('dataset_key' or 'cohort').")
 
-    out["image_id"] = out[id_col].astype(str)
+    _check_non_empty_column(out, id_col, context)
+    _check_non_empty_column(out, cohort_col, context)
+    if out[y_col].isna().any():
+        raise ValueError(f"Manifest label column '{y_col}' contains NaN in {context}.")
+
+    out["image_id"] = out[id_col].astype(str).str.strip()
     out["cohort"] = (
         out[cohort_col]
         .astype(str)
@@ -3412,16 +3896,19 @@ def normalize_manifest_df(
     if "image_key" not in out.columns:
         out["image_key"] = out["cohort"] + "::" + out["image_id"]
     else:
-        out["image_key"] = out["image_key"].astype(str)
+        _check_non_empty_column(out, "image_key", context)
+        out["image_key"] = out["image_key"].astype(str).str.strip()
 
     if out["image_key"].duplicated().any():
         dups = out.loc[out["image_key"].duplicated(), "image_key"].head(5).tolist()
         raise ValueError(f"Duplicate image_key entries in manifest: {dups}")
 
     if "patient_key" in out.columns:
-        out["patient_key"] = out["patient_key"].astype(str)
+        _check_non_empty_column(out, "patient_key", context)
+        out["patient_key"] = out["patient_key"].astype(str).str.strip()
     elif "patient_id" in out.columns:
-        out["patient_key"] = out["patient_id"].astype(str)
+        _check_non_empty_column(out, "patient_id", context)
+        out["patient_key"] = out["patient_id"].astype(str).str.strip()
     else:
         out["patient_key"] = out["image_key"]
 
@@ -3429,9 +3916,16 @@ def normalize_manifest_df(
         out["patient_identity_status"] = "legacy_unverified"
 
     if patient_map is not None:
-        mapping = pd.read_csv(patient_map, dtype=str)
-        if mapping["image_key"].duplicated().any() or mapping["patient_key"].isna().any():
-            raise ValueError(f"Invalid verified patient mapping: {patient_map}")
+        pm_path = Path(patient_map).expanduser().resolve()
+        if not pm_path.is_file():
+            raise FileNotFoundError(f"Patient map file not found: {pm_path}")
+        mapping = pd.read_csv(pm_path, dtype=str)
+        if not {"image_key", "patient_key"}.issubset(mapping.columns):
+            raise ValueError(f"Patient map {pm_path} must contain 'image_key' and 'patient_key' columns.")
+        _check_non_empty_column(mapping, "image_key", str(pm_path))
+        _check_non_empty_column(mapping, "patient_key", str(pm_path))
+        if mapping["image_key"].duplicated().any():
+            raise ValueError(f"Invalid verified patient mapping (duplicate image_key): {pm_path}")
         mp = mapping.set_index("image_key")["patient_key"]
         known = out["image_key"].isin(mp.index)
         out.loc[known, "patient_key"] = out.loc[known, "image_key"].map(mp)
@@ -3439,11 +3933,39 @@ def normalize_manifest_df(
 
     path_src_col = next((c for c in ("native_path", "raw_full_path", "original_relative_path") if c in out.columns), None)
     if path_src_col is not None:
+        _check_non_empty_column(out, path_src_col, context)
         out["original_relative_path"] = out[path_src_col].astype(str).map(relative_image_path)
     if images_root is not None and "original_relative_path" in out.columns:
         root = Path(images_root)
         out["runtime_path"] = [str(root.joinpath(*PurePosixPath(p).parts)) for p in out["original_relative_path"]]
     return out
+
+
+def read_manifest(
+    path: Path,
+    images_root: Optional[Path] = None,
+    patient_map: Optional[Path] = None,
+    verify_files: bool = True,
+) -> pd.DataFrame:
+    """Read a LODO CSV manifest preserving string IDs and validating runtime paths."""
+    p = Path(path).expanduser().resolve(strict=True)
+    str_cols = {
+        "image_id": str,
+        "patient_id": str,
+        "image_key": str,
+        "patient_key": str,
+        "dataset_key": str,
+        "cohort": str,
+        "fold_key": str,
+        "native_path": str,
+        "raw_full_path": str,
+        "original_relative_path": str,
+    }
+    raw = pd.read_csv(p, dtype=str_cols)
+    df = normalize_manifest_df(raw, patient_map=patient_map, images_root=images_root, context=p.name)
+    if images_root is not None and verify_files:
+        verify_images_readable(df, check_decode=False)
+    return df
 
 
 def verify_images_readable(
@@ -3489,19 +4011,17 @@ def build_natural_source_train(
         raise ValueError(f"Invalid fold_id={fold_id}")
     held_cohort = CANONICAL_FOLD_TO_COHORT[fold_id]
 
-    va_raw = pd.read_csv(folds_dir / f"fold_{fold_id}_{held_cohort}_val.csv", dtype=str)
-    va_df = normalize_manifest_df(va_raw, patient_map=patient_map, images_root=images_root)
+    va_path = folds_dir / f"fold_{fold_id}_{held_cohort}_val.csv"
+    va_df = read_manifest(va_path, images_root=images_root, patient_map=patient_map, verify_files=False)
 
     source_parts: List[pd.DataFrame] = []
-    input_hashes: Dict[str, str] = {
-        f"fold_{fold_id}_{held_cohort}_val.csv": sha256_file(folds_dir / f"fold_{fold_id}_{held_cohort}_val.csv")
-    }
+    input_hashes: Dict[str, str] = {va_path.name: sha256_file(va_path)}
     for src_fold, src_cohort in CANONICAL_FOLD_TO_COHORT.items():
         if src_fold == fold_id:
             continue
         tp = folds_dir / f"fold_{src_fold}_{src_cohort}_test.csv"
         input_hashes[tp.name] = sha256_file(tp)
-        part = normalize_manifest_df(pd.read_csv(tp, dtype=str), patient_map=patient_map, images_root=images_root)
+        part = read_manifest(tp, images_root=images_root, patient_map=patient_map, verify_files=False)
         source_parts.append(part)
 
     pool_df = pd.concat(source_parts, ignore_index=True)
@@ -3509,6 +4029,12 @@ def build_natural_source_train(
         raise ValueError(f"Duplicate image_key detected across source cohorts for fold {fold_id}.")
 
     va_keys = set(va_df["image_key"])
+    outside = va_keys - set(pool_df["image_key"])
+    if outside:
+        raise ValueError(
+            f"Fold {fold_id} source_val contains {len(outside)} image_key values absent from the 5-cohort source pool; "
+            f"sample={sorted(outside)[:3]}"
+        )
     nat_train = pool_df[~pool_df["image_key"].isin(va_keys)].copy().reset_index(drop=True)
 
     # Verify zero group overlap between reconstructed natural source_train and source_val
@@ -3539,11 +4065,14 @@ def audit_lodo_manifests(
     folds_dir: Path,
     images_root: Optional[Path] = None,
     check_decode: bool = False,
+    patient_map: Optional[Path] = None,
+    max_decode_per_cohort: int = 10,
 ) -> Dict[str, Any]:
     """Comprehensive audit of LODO CSV manifests, group leakage, quota vs natural counts, and optional images."""
     folds_dir = Path(folds_dir)
     fold_reports: List[Dict[str, Any]] = []
     inventory_per_cohort: Dict[str, int] = {}
+    identity_statuses: Dict[str, int] = {}
 
     for fold_id, cohort in CANONICAL_FOLD_TO_COHORT.items():
         p_tr = folds_dir / f"fold_{fold_id}_{cohort}_train.csv"
@@ -3553,9 +4082,9 @@ def audit_lodo_manifests(
             if not p.is_file():
                 raise FileNotFoundError(f"Missing LODO manifest: {p}")
 
-        tr = normalize_manifest_df(pd.read_csv(p_tr, dtype=str), images_root=images_root)
-        va = normalize_manifest_df(pd.read_csv(p_va, dtype=str), images_root=images_root)
-        te = normalize_manifest_df(pd.read_csv(p_te, dtype=str), images_root=images_root)
+        tr = read_manifest(p_tr, images_root=images_root, patient_map=patient_map, verify_files=False)
+        va = read_manifest(p_va, images_root=images_root, patient_map=patient_map, verify_files=False)
+        te = read_manifest(p_te, images_root=images_root, patient_map=patient_map, verify_files=False)
 
         if set(te["cohort"].unique()) != {cohort}:
             raise ValueError(f"Fold {fold_id} test manifest cohort mismatch: {te['cohort'].unique().tolist()}")
@@ -3571,7 +4100,7 @@ def audit_lodo_manifests(
                     f"images={len(img_ov)}, groups={len(grp_ov)}"
                 )
 
-        nat_tr, nat_meta = build_natural_source_train(folds_dir, fold_id, images_root=images_root)
+        nat_tr, nat_meta = build_natural_source_train(folds_dir, fold_id, patient_map=patient_map, images_root=images_root)
         tr_in_nat = set(tr["image_key"]).issubset(set(nat_tr["image_key"]))
         if not tr_in_nat:
             raise ValueError(f"Fold {fold_id} quota train is not a subset of natural source_train.")
@@ -3583,8 +4112,14 @@ def audit_lodo_manifests(
         if not (merged_lbl["y_true_quota"] == merged_lbl["y_true_nat"]).all():
             raise ValueError(f"Fold {fold_id} label discrepancy between train.csv and test/pool manifests.")
 
+        decode_info = None
         if images_root is not None:
-            verify_images_readable(te, check_decode=check_decode, max_checks=50 if check_decode else None)
+            verify_images_readable(te, check_decode=False)
+            if check_decode:
+                decode_info = verify_images_readable(te, check_decode=True, max_checks=max_decode_per_cohort)
+
+        for status_val, cnt in te["patient_identity_status"].value_counts().items():
+            identity_statuses[str(status_val)] = identity_statuses.get(str(status_val), 0) + int(cnt)
 
         inventory_per_cohort[cohort] = int(len(te))
         fold_reports.append(
@@ -3600,6 +4135,8 @@ def audit_lodo_manifests(
                 "target_g3_support": int((te["y_true"] == 3).sum()),
                 "realized_natural_train_ratio": nat_meta["realized_train_ratio"],
                 "quota_subset_of_natural": True,
+                "image_files_verified": images_root is not None,
+                "bounded_decode_checked": decode_info["checked"] if decode_info else 0,
                 "sha256": {
                     "train": sha256_file(p_tr),
                     "val": sha256_file(p_va),
@@ -3611,7 +4148,87 @@ def audit_lodo_manifests(
     return {
         "total_target_evaluated_images": int(sum(inventory_per_cohort.values())),
         "target_counts_by_cohort": inventory_per_cohort,
+        "patient_identity_status_counts": identity_statuses,
         "folds": fold_reports,
+    }
+
+
+def resolve_assets(
+    fold_source: Path,
+    image_source: Optional[Path],
+    workspace: Path,
+    *,
+    manifest_root_override: Optional[Path] = None,
+    image_root_override: Optional[Path] = None,
+    patient_map: Optional[Path] = None,
+    stage_dir_to_ssd: bool = False,
+    check_decode_per_cohort: int = 5,
+    folds: Sequence[int] = tuple(range(6)),
+    show_progress: bool = True,
+) -> Dict[str, Any]:
+    """Notebook 00-compatible staging and root discovery across 18 manifests and fundus images."""
+    archives_dir = Path(workspace).expanduser().resolve() / "archives"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_fold_dir, fold_stage_prov = stage_asset_with_provenance(
+        fold_source, archives_dir, stage_dir_to_ssd=stage_dir_to_ssd, show_progress=show_progress
+    )
+    manifest_root = discover_manifest_root(staged_fold_dir, manifest_root_override=manifest_root_override)
+
+    frames: Dict[Tuple[int, str], pd.DataFrame] = {}
+    manifest_hashes: Dict[str, str] = {}
+    required_relpaths_set = set()
+    for fold_id in folds:
+        cohort = CANONICAL_FOLD_TO_COHORT[fold_id]
+        for suffix in ("train", "val", "test"):
+            m_path = manifest_root / f"fold_{fold_id}_{cohort}_{suffix}.csv"
+            manifest_hashes[m_path.name] = sha256_file(m_path)
+            df = read_manifest(m_path, images_root=None, patient_map=patient_map, verify_files=False)
+            frames[(fold_id, suffix)] = df
+            if "original_relative_path" in df.columns:
+                required_relpaths_set.update(df["original_relative_path"].astype(str).tolist())
+
+    required_relpaths = sorted(required_relpaths_set)
+    if not required_relpaths:
+        raise ValueError(f"Manifests under {manifest_root} contain no resolvable image relative paths.")
+
+    image_stage_prov: Optional[Dict[str, Any]] = None
+    image_root: Optional[Path] = None
+    decode_summary: Dict[str, Any] = {}
+    if image_root_override is not None:
+        image_root = find_unique_root(Path(image_root_override), required_relpaths)
+        image_stage_prov = {
+            "source_path": str(Path(image_root_override).resolve()),
+            "source_type": "override_directory",
+            "staged_path": str(image_root),
+            "staged_to_ssd": False,
+            "reused_cache": True,
+            "archive_index_sha256": None,
+            "uncompressed_bytes": None,
+        }
+    elif image_source is not None:
+        staged_img_dir, image_stage_prov = stage_asset_with_provenance(
+            image_source, archives_dir, stage_dir_to_ssd=stage_dir_to_ssd, show_progress=show_progress
+        )
+        image_root = find_unique_root(staged_img_dir, required_relpaths)
+
+    if image_root is not None:
+        # Check every target cohort exists cleanly and run bounded OpenCV decode verification
+        for fold_id in folds:
+            cohort = CANONICAL_FOLD_TO_COHORT[fold_id]
+            te_df = normalize_manifest_df(frames[(fold_id, "test")], patient_map=patient_map, images_root=image_root)
+            verify_images_readable(te_df, check_decode=False)
+            dec = verify_images_readable(te_df, check_decode=True, max_checks=check_decode_per_cohort)
+            decode_summary[cohort] = {"total_target_images": int(len(te_df)), "decoded_ok": int(dec["checked"])}
+
+    return {
+        "manifest_root": str(manifest_root),
+        "images_root": str(image_root) if image_root is not None else None,
+        "required_unique_images": int(len(required_relpaths)),
+        "manifest_sha256": manifest_hashes,
+        "fold_staging": fold_stage_prov,
+        "image_staging": image_stage_prov,
+        "bounded_decode_summary": decode_summary,
     }
 
 
@@ -3622,13 +4239,14 @@ def validate_p0_cache(
     splits: Sequence[str] = ("source_train", "source_val", "target"),
     require_features: bool = False,
 ) -> Dict[str, Any]:
-    """Verify P0 COMPLETE.json digests, finite probabilities, alignment, and optional z.npy arrays."""
+    """Verify Notebook 00 P0 artifacts: 36 shards, COMPLETE.json SHA-256s, order, probabilities, and z.npy."""
     p0_dir = Path(p0_dir)
     lodo_dir = p0_dir / "lodo"
     if not lodo_dir.is_dir():
         raise FileNotFoundError(f"Missing P0 lodo/ directory at: {p0_dir}")
 
     checked_shards = 0
+    expected_shards = len(variants) * len(folds) * len(splits)
     ckpt_hashes: Dict[str, str] = {}
     for variant in variants:
         for fold in folds:
@@ -3648,16 +4266,32 @@ def validate_p0_cache(
                         raise ValueError(f"Mixed checkpoint_sha256 in {unit_key}/{split}")
                     ckpt_hashes[unit_key] = ckpt_sha
 
-                files_meta = meta.get("files", {})
+                files_meta = meta.get("files")
+                if not isinstance(files_meta, dict) or not files_meta:
+                    raise ValueError(f"COMPLETE.json missing recorded file digests in {shard_dir}")
+                for rel_name, expected_digest in files_meta.items():
+                    fp = shard_dir / rel_name
+                    if not fp.is_file():
+                        raise FileNotFoundError(f"Missing recorded file '{rel_name}' in {shard_dir}")
+                    if sha256_file(fp) != expected_digest:
+                        raise ValueError(f"Checksum mismatch for '{rel_name}' in {shard_dir}")
+
                 pred_path = shard_dir / "predictions.csv"
                 if not pred_path.is_file():
                     raise FileNotFoundError(f"Missing predictions.csv in {shard_dir}")
-                if "predictions.csv" in files_meta and sha256_file(pred_path) != files_meta["predictions.csv"]:
-                    raise ValueError(f"Corrupted/tampered predictions.csv digest in {shard_dir}")
 
-                df = pd.read_csv(pred_path)
+                df = pd.read_csv(pred_path, dtype={"image_key": str, "image_id": str, "patient_key": str})
                 if df.empty or df["image_key"].duplicated().any():
                     raise ValueError(f"Empty or duplicate image_key in {pred_path}")
+                if meta.get("image_keys") is not None and df["image_key"].tolist() != meta["image_keys"]:
+                    raise ValueError(f"Prediction image_key order mismatch vs COMPLETE.json in {shard_dir}")
+                if "variant" in df.columns and set(df["variant"].astype(str)) != {variant}:
+                    raise ValueError(f"Wrong variant column values in {pred_path}: expected '{variant}'")
+                if "fold_id" in df.columns and set(pd.to_numeric(df["fold_id"], errors="raise").astype(int)) != {int(fold)}:
+                    raise ValueError(f"Wrong fold_id column values in {pred_path}: expected {fold}")
+                if "split_role" in df.columns and set(df["split_role"].astype(str)) != {split}:
+                    raise ValueError(f"Wrong split_role column values in {pred_path}: expected '{split}'")
+
                 p = df[list(PROB_COLS)].to_numpy(dtype=np.float64)
                 if not np.isfinite(p).all() or (p < 0.0).any() or not np.allclose(p.sum(axis=1), 1.0, atol=1e-6, rtol=0.0):
                     raise ValueError(f"Invalid probabilities in {pred_path}")
@@ -3666,17 +4300,83 @@ def validate_p0_cache(
                 if require_features or z_path.is_file():
                     if not z_path.is_file():
                         raise FileNotFoundError(f"Missing z.npy in {shard_dir}")
-                    if "z.npy" in files_meta and sha256_file(z_path) != files_meta["z.npy"]:
-                        raise ValueError(f"Corrupted/tampered z.npy digest in {shard_dir}")
-                    z = np.load(z_path, mmap_mode="r")
-                    if z.ndim != 2 or z.shape[0] != len(df):
-                        raise ValueError(f"Row mismatch z.npy {z.shape} vs predictions {len(df)} in {shard_dir}")
-                    if not np.isfinite(np.asarray(z[: min(8, len(df))])).all():
-                        raise ValueError(f"Non-finite values in {z_path}")
+                    z = np.load(z_path, mmap_mode="r", allow_pickle=False)
+                    if z.ndim != 2 or z.shape != (len(df), 512):
+                        raise ValueError(f"Shape mismatch z.npy {z.shape} vs expected ({len(df)}, 512) in {shard_dir}")
+                    # Chunked finite scan to avoid loading huge arrays into RAM
+                    for start in range(0, len(df), 4096):
+                        if not np.isfinite(np.asarray(z[start : start + 4096])).all():
+                            raise ValueError(f"Non-finite values in {z_path} around row {start}")
 
                 checked_shards += 1
 
-    return {"p0_dir": str(p0_dir), "checked_shards": checked_shards, "checkpoint_hashes": ckpt_hashes}
+    g0_info = None
+    g0_path = p0_dir / "G0_STATUS.json"
+    if g0_path.is_file():
+        g0_info = json.loads(g0_path.read_text(encoding="utf-8"))
+
+    return {
+        "ok": True,
+        "status": "VALIDATED",
+        "p0_dir": str(p0_dir),
+        "checked_shards": checked_shards,
+        "expected_shards": expected_shards,
+        "checkpoint_hashes": ckpt_hashes,
+        "g0_status": g0_info,
+    }
+
+
+def audit_p0_cache_status(
+    p0_dir: Optional[Path],
+    require_features: bool = True,
+) -> Dict[str, Any]:
+    """Non-throwing audit of historical P0 cache reporting exact validation status and blocked workflows."""
+    blocked = ["11_journal_decoders_and_probes (legacy P0 replay)", "15_journal_reports (P0 baseline tables)"]
+    if p0_dir is None:
+        return {
+            "status": "MISSING",
+            "ok": False,
+            "p0_dir": None,
+            "checked_shards": 0,
+            "expected_shards": 36,
+            "error": "No P0 directory configured.",
+            "blocked_downstream_workflows": blocked,
+        }
+    p0_path = Path(p0_dir)
+    if not p0_path.exists() or not (p0_path / "lodo").is_dir():
+        return {
+            "status": "MISSING",
+            "ok": False,
+            "p0_dir": str(p0_path),
+            "checked_shards": 0,
+            "expected_shards": 36,
+            "error": f"P0 lodo/ directory missing at {p0_path}",
+            "blocked_downstream_workflows": blocked,
+        }
+    try:
+        res = validate_p0_cache(p0_path, require_features=require_features)
+        res["blocked_downstream_workflows"] = []
+        return res
+    except FileNotFoundError as exc:
+        return {
+            "status": "INCOMPLETE",
+            "ok": False,
+            "p0_dir": str(p0_path),
+            "checked_shards": 0,
+            "expected_shards": 36,
+            "error": str(exc),
+            "blocked_downstream_workflows": blocked,
+        }
+    except Exception as exc:
+        return {
+            "status": "INVALID",
+            "ok": False,
+            "p0_dir": str(p0_path),
+            "checked_shards": 0,
+            "expected_shards": 36,
+            "error": str(exc),
+            "blocked_downstream_workflows": blocked,
+        }
 
 
 def save_predictions_table(df: pd.DataFrame, out_dir: Path, prefer_parquet: bool = True) -> Path:
@@ -4478,6 +5178,7 @@ def compute_clm_decision_regions(
 """Epoch-boundary resumable trainer, RNG stream manager, shared encoder init, and pilot profiler."""
 
 
+import gc
 import os
 import random
 import time
@@ -5106,68 +5807,163 @@ def run_pilot_profile(
     output_path: Path,
     device: str = "cpu",
     n_profile_steps: int = 4,
+    n_warmup_steps: int = 1,
 ) -> Dict[str, Any]:
-    """Measure step wall time, peak VRAM, and project full campaign budget transparently."""
+    """Measure end-to-end step wall time, valid patches, AMP peak VRAM, and project full budget cleanly."""
+    is_cuda = torch.cuda.is_available() and "cuda" in str(device)
     model = model.to(device)
     model.train()
     opt, _ = build_optimizer_and_scheduler(model, cfg)
-    if torch.cuda.is_available() and "cuda" in str(device):
+    use_amp = (cfg.training.amp_mode != "none") and is_cuda
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    use_scaler = use_amp and (amp_dtype == torch.float16)
+    scaler = torch.amp.GradScaler("cuda" if is_cuda else "cpu", enabled=use_scaler)
+
+    if is_cuda:
         torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
         gpu_name = torch.cuda.get_device_name(0)
     else:
         gpu_name = "CPU"
 
-    step_times: List[float] = []
-    data_times: List[float] = []
-    patch_counts: List[int] = []
-    t_data_start = time.perf_counter()
-    for step_idx, batch in enumerate(loader, start=1):
-        data_times.append(time.perf_counter() - t_data_start)
-        t_step = time.perf_counter()
-        g_img = _normalize_batch_u8(batch["global_img"], device)
-        l_patches = _normalize_batch_u8(batch["local_patches"], device) if batch.get("local_patches") is not None else None
-        if l_patches is not None:
-            patch_counts.append(int(l_patches.shape[1]))
-        targets = batch["label"].to(device).long()
-        opt.zero_grad(set_to_none=True)
-        out = model(g_img, local_patches=l_patches)
-        obj = objective.compute(out, targets, epoch=1)
-        obj.total_loss.backward()
-        opt.step()
-        step_times.append(time.perf_counter() - t_step)
-        if step_idx >= n_profile_steps:
-            break
-        t_data_start = time.perf_counter()
+    try:
+        available_batches = len(loader)
+    except TypeError:
+        available_batches = int(n_profile_steps)
+    total_target_steps = min(int(n_profile_steps), available_batches) if available_batches > 0 else int(n_profile_steps)
+    warmup = min(int(n_warmup_steps), max(0, total_target_steps - 1))
 
-    peak_vram_mb = (
-        float(torch.cuda.max_memory_allocated(device) / (1024**2))
-        if (torch.cuda.is_available() and "cuda" in str(device))
-        else 0.0
-    )
+    compute_times: List[float] = []
+    data_times: List[float] = []
+    step_times: List[float] = []
+    valid_patch_counts: List[float] = []
+    padded_patch_counts: List[float] = []
+    oom_diag: Optional[Dict[str, Any]] = None
+
+    try:
+        t_data_start = time.perf_counter()
+        for step_idx, batch in enumerate(loader, start=1):
+            data_dt = time.perf_counter() - t_data_start
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            t_comp_start = time.perf_counter()
+
+            g_img = _normalize_batch_u8(batch["global_img"], device)
+            l_patches = _normalize_batch_u8(batch["local_patches"], device) if batch.get("local_patches") is not None else None
+            p_mask = batch.get("patch_mask")
+            if p_mask is not None:
+                p_mask = p_mask.to(device)
+            if l_patches is not None:
+                padded_patch_counts.append(float(l_patches.shape[1]))
+                if p_mask is not None:
+                    valid_patch_counts.append(float(p_mask.sum(dim=1).float().mean().item()))
+                else:
+                    valid_patch_counts.append(float(l_patches.shape[1]))
+
+            targets = batch["label"].to(device).long()
+            opt.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast("cuda" if is_cuda else "cpu", dtype=amp_dtype, enabled=use_amp):
+                out = model(g_img, local_patches=l_patches, patch_mask=p_mask)
+                obj = objective.compute(out, targets, epoch=1)
+                loss = obj.total_loss
+
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                if cfg.training.grad_clip > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                if cfg.training.grad_clip > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
+                opt.step()
+
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            comp_dt = time.perf_counter() - t_comp_start
+
+            if step_idx > warmup:
+                data_times.append(data_dt)
+                compute_times.append(comp_dt)
+                step_times.append(data_dt + comp_dt)
+
+            if step_idx >= total_target_steps:
+                break
+            t_data_start = time.perf_counter()
+
+        peak_alloc_mb = float(torch.cuda.max_memory_allocated(device) / (1024**2)) if is_cuda else 0.0
+        peak_res_mb = float(torch.cuda.max_memory_reserved(device) / (1024**2)) if is_cuda else 0.0
+    except torch.cuda.OutOfMemoryError as exc:
+        peak_alloc_mb = float(torch.cuda.max_memory_allocated(device) / (1024**2)) if is_cuda else 0.0
+        peak_res_mb = float(torch.cuda.max_memory_reserved(device) / (1024**2)) if is_cuda else 0.0
+        oom_diag = {
+            "status": "CUDA_OOM",
+            "fold_id": cfg.fold_id,
+            "cohort": cfg.cohort,
+            "batch_size": cfg.training.batch_size,
+            "amp_enabled": use_amp,
+            "amp_dtype": str(amp_dtype) if use_amp else "fp32",
+            "last_padded_patches": padded_patch_counts[-1] if padded_patch_counts else 0.0,
+            "last_valid_patches_mean": valid_patch_counts[-1] if valid_patch_counts else 0.0,
+            "peak_vram_mb": peak_alloc_mb,
+            "peak_vram_reserved_mb": peak_res_mb,
+            "error": str(exc),
+            "note": "Protocol batch size and resolution were NOT silently reduced; consider fallback tier only after explicit decision.",
+        }
+        atomic_write_json(output_path, oom_diag)
+        raise RuntimeError(f"CUDA OutOfMemory during pilot on fold {cfg.fold_id} ({cfg.cohort}): {exc}") from exc
+    finally:
+        del opt, scaler
+        model.to("cpu")
+        del model
+        gc.collect()
+        if is_cuda:
+            torch.cuda.empty_cache()
+
+    mean_data_s = float(np.mean(data_times)) if data_times else 0.0
+    mean_comp_s = float(np.mean(compute_times)) if compute_times else 0.0
     mean_step_s = float(np.mean(step_times)) if step_times else 0.0
+    mean_valid_patches = float(np.mean(valid_patch_counts[warmup:])) if len(valid_patch_counts) > warmup else (float(np.mean(valid_patch_counts)) if valid_patch_counts else 0.0)
+    mean_padded_patches = float(np.mean(padded_patch_counts[warmup:])) if len(padded_patch_counts) > warmup else (float(np.mean(padded_patch_counts)) if padded_patch_counts else 0.0)
+
     steps_per_epoch = max(1, int(np.ceil(n_train_images_full / float(cfg.training.batch_size))))
     est_epoch_s = mean_step_s * steps_per_epoch
     est_run_hours = (est_epoch_s * cfg.training.epochs) / 3600.0
 
     report = {
+        "status": "TEST_ONLY_PILOT" if cfg.is_test_only else "PILOT_PROFILED",
         "measured": {
             "device": gpu_name,
             "fold_id": cfg.fold_id,
             "cohort": cfg.cohort,
+            "config_id": cfg.config_id,
+            "batch_size": cfg.training.batch_size,
+            "amp_enabled": use_amp,
+            "amp_dtype": str(amp_dtype) if use_amp else "fp32",
+            "warmup_steps": warmup,
             "n_profile_steps": len(step_times),
+            "mean_data_seconds": mean_data_s,
+            "mean_compute_seconds": mean_comp_s,
             "mean_step_seconds": mean_step_s,
-            "mean_data_seconds": float(np.mean(data_times)) if data_times else 0.0,
-            "mean_patches_per_image": float(np.mean(patch_counts)) if patch_counts else 0.0,
-            "peak_vram_mb": peak_vram_mb,
+            "mean_valid_patches_per_image": mean_valid_patches,
+            "mean_padded_patches_per_image": mean_padded_patches,
+            "mean_patches_per_image": mean_valid_patches,
+            "peak_vram_mb": peak_alloc_mb,
+            "peak_vram_reserved_mb": peak_res_mb,
         },
         "projected": {
             "is_projection": True,
+            "epochs_projected": cfg.training.epochs,
             "n_train_images_full": int(n_train_images_full),
             "steps_per_epoch": steps_per_epoch,
             "projected_epoch_seconds": est_epoch_s,
             "projected_single_run_hours_at_max_epochs": est_run_hours,
             "projected_72_unit_e2_hours": est_run_hours * 72.0,
             "projected_36_unit_e4_hours": est_run_hours * 36.0,
+            "note": "Runtime projection extrapolated from short pilot steps (data+compute); not a completed training run.",
         },
     }
     atomic_write_json(output_path, report)
@@ -5405,19 +6201,39 @@ def prepare_real_fold_loaders(
     cfg: JournalExperimentConfig,
     batch_size: Optional[int] = None,
     num_workers: int = 0,
+    pin_memory: bool = False,
+    patient_map: Optional[Path] = None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader, np.ndarray, Dict[str, str], torch.Generator]:
     """Prepare source_train, source_val, and held-out target DataLoaders from verified manifests."""
     fold_id = cfg.fold_id
     cohort = cfg.cohort
-    nat_tr_df, _ = build_natural_source_train(folds_dir, fold_id, images_root=images_root)
-    va_df = normalize_manifest_df(pd.read_csv(folds_dir / f"fold_{fold_id}_{cohort}_val.csv", dtype=str), images_root=images_root)
-    te_df = normalize_manifest_df(pd.read_csv(folds_dir / f"fold_{fold_id}_{cohort}_test.csv", dtype=str), images_root=images_root)
+    nat_tr_df, _ = build_natural_source_train(
+        folds_dir, fold_id, patient_map=patient_map, images_root=images_root
+    )
+    va_df = read_manifest(
+        folds_dir / f"fold_{fold_id}_{cohort}_val.csv",
+        images_root=images_root,
+        patient_map=patient_map,
+        verify_files=True,
+    )
+    te_df = read_manifest(
+        folds_dir / f"fold_{fold_id}_{cohort}_test.csv",
+        images_root=images_root,
+        patient_map=patient_map,
+        verify_files=True,
+    )
 
     natural_counts = np.array([(nat_tr_df["y_true"] == k).sum() for k in range(5)], dtype=np.int64)
     if cfg.training.sampling_policy == "quota_balanced":
-        tr_df = normalize_manifest_df(pd.read_csv(folds_dir / f"fold_{fold_id}_{cohort}_train.csv", dtype=str), images_root=images_root)
+        tr_df = read_manifest(
+            folds_dir / f"fold_{fold_id}_{cohort}_train.csv",
+            images_root=images_root,
+            patient_map=patient_map,
+            verify_files=True,
+        )
     else:
         tr_df = nat_tr_df
+        verify_images_readable(tr_df, check_decode=False)
 
     bs = batch_size or cfg.training.batch_size
     streams = RNGStreams.from_seed_train(cfg.seeds.seed_train)
@@ -5427,9 +6243,17 @@ def prepare_real_fold_loaders(
     ds_va = ManifestDualBranchAdapter(va_df, split="eval")
     ds_te = ManifestDualBranchAdapter(te_df, split="eval")
 
-    tr_loader = DataLoader(ds_tr, batch_size=bs, shuffle=True, generator=gen, num_workers=num_workers, collate_fn=pad_collate_fn)
-    va_loader = DataLoader(ds_va, batch_size=bs, shuffle=False, num_workers=num_workers, collate_fn=pad_collate_fn)
-    te_loader = DataLoader(ds_te, batch_size=bs, shuffle=False, num_workers=num_workers, collate_fn=pad_collate_fn)
+    dl_kwargs: Dict[str, Any] = {
+        "num_workers": int(num_workers),
+        "pin_memory": bool(pin_memory),
+        "collate_fn": pad_collate_fn,
+    }
+    if int(num_workers) > 0:
+        dl_kwargs["persistent_workers"] = True
+
+    tr_loader = DataLoader(ds_tr, batch_size=bs, shuffle=True, generator=gen, **dl_kwargs)
+    va_loader = DataLoader(ds_va, batch_size=bs, shuffle=False, **dl_kwargs)
+    te_loader = DataLoader(ds_te, batch_size=bs, shuffle=False, **dl_kwargs)
 
     hashes = {
         "source_train": object_hash(tr_df["image_key"].tolist()),
@@ -5437,6 +6261,81 @@ def prepare_real_fold_loaders(
         "target": object_hash(te_df["image_key"].tolist()),
     }
     return tr_loader, va_loader, te_loader, natural_counts, hashes, gen
+
+
+def run_real_dataloader_sanity_check(
+    folds_dir: Path,
+    images_root: Path,
+    folds: Sequence[int] = (4, 1),
+    batch_size: int = 4,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+    patient_map: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Inspect one real batch per fold to confirm tensor geometry, labels, patch masks, and paths."""
+    reports: List[Dict[str, Any]] = []
+    for fid in folds:
+        cohort = CANONICAL_FOLD_TO_COHORT[fid]
+        cfg = JournalExperimentConfig(
+            run_id="dataloader_sanity_check",
+            experiment="PILOT",
+            config_id="E2_D_clm_cloglog_nll_qwk",
+            fold_id=fid,
+            cohort=cohort,
+            seeds=SeedConfig(seed_train=0),
+            model=ModelSpec(head_type="clm", clm_link="cloglog", pretrained=False),
+            objective=ObjectiveSpec(objective_id="clm_nll_qwk", use_qwk=True, target_qwk_weight=0.4, qwk_warmup_epochs=15),
+            training=TrainingSpec(epochs=30, batch_size=batch_size, amp_mode="none"),
+        )
+        tr_loader, _, _, nat_counts, hashes, _ = prepare_real_fold_loaders(
+            folds_dir=folds_dir,
+            images_root=images_root,
+            cfg=cfg,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            patient_map=patient_map,
+        )
+        batch = next(iter(tr_loader))
+        g_img = batch["global_img"]
+        l_patches = batch["local_patches"]
+        p_mask = batch["patch_mask"]
+        labels = batch["label"]
+
+        if g_img.ndim != 4 or g_img.shape[1:] != (3, 512, 512) or g_img.dtype != torch.uint8:
+            raise ValueError(f"Unexpected global_img tensor: shape={tuple(g_img.shape)}, dtype={g_img.dtype}")
+        if l_patches.ndim != 5 or l_patches.shape[2:] != (3, 128, 128) or l_patches.dtype != torch.uint8:
+            raise ValueError(f"Unexpected local_patches tensor: shape={tuple(l_patches.shape)}, dtype={l_patches.dtype}")
+        if p_mask.ndim != 2 or p_mask.shape != l_patches.shape[:2] or p_mask.dtype != torch.bool:
+            raise ValueError(f"Unexpected patch_mask tensor: shape={tuple(p_mask.shape)}, dtype={p_mask.dtype}")
+        if not (p_mask.sum(dim=1) >= 1).all():
+            raise ValueError(f"Fold {fid} batch contains image with zero valid MIL patches.")
+        if not ((labels >= 0) & (labels <= 4)).all():
+            raise ValueError(f"Fold {fid} batch contains label outside 0..4: {labels.tolist()}")
+
+        valid_per_img = p_mask.sum(dim=1).tolist()
+        tr_df = tr_loader.dataset.df
+        key_to_path = dict(zip(tr_df["image_key"].astype(str), tr_df["runtime_path"].astype(str)))
+        sample_paths = [key_to_path[k] for k in batch["image_key"][:2] if k in key_to_path]
+
+        reports.append(
+            {
+                "fold_id": fid,
+                "cohort": cohort,
+                "global_img_shape": list(g_img.shape),
+                "global_img_dtype": str(g_img.dtype),
+                "local_patches_shape": list(l_patches.shape),
+                "local_patches_dtype": str(l_patches.dtype),
+                "patch_mask_shape": list(p_mask.shape),
+                "valid_patches_per_image": [int(x) for x in valid_per_img],
+                "padded_patch_slots": int(l_patches.shape[1]),
+                "batch_labels": [int(x) for x in labels.tolist()],
+                "natural_source_train_counts": [int(x) for x in nat_counts.tolist()],
+                "sample_resolved_paths": sample_paths,
+                "source_train_hash": hashes["source_train"],
+            }
+        )
+    return {"status": "SANITY_OK", "folds_checked": list(folds), "batches": reports}
 
 # %% [markdown]
 # ## Experiment Workflow & Entry Points
