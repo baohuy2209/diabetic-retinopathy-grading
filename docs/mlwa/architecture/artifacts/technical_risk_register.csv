@@ -1,0 +1,15 @@
+finding_id,severity,affected_files,summary,requires_supervisor_approval,status
+RISK-01,CRITICAL,docs/mlwa/workload_inventory.json;outputs/,Zero live CUDA GPU benchmark data exists (all GPU hours PENDING_GPU_BENCHMARK),False,OPEN
+RISK-02,CRITICAL,experiments/mlwa/runner_utils.py;data/datasets.py,Un-cached per-epoch CPU OpenCV preprocessing and fallback global_resnet50_v1 still extracts/discards 64 patches,False,OPEN
+RISK-03,HIGH,workflows/mlwa/06_journal_preflight_and_pilot.py,NB06 CPU resource_benchmark crashes at batch_size=12 (0xC0000005) inside _encode_local_whole_bag,False,OPEN
+RISK-04,HIGH,workflows/mlwa/08_E2b_link_ablation.py;09_E4_imbalance_baselines.py;experiments/mlwa/registry.py;README_MLWA_EXPERIMENTS.md,NB08/NB09/registry do not support ARCH_TIER=fallback_global_resnet50 despite README claiming 162 fallback runs,True,OPEN
+RISK-05,HIGH,docs/mlwa/analysis_plan.md;docs/mlwa/e4_ambiguity_and_approval_checklist.md,analysis_plan.md remains DRAFT (no lock.json) and E4 Softmax vs Appendix B V3 ambiguity awaits decision,True,OPEN
+RISK-06,HIGH,tools/inline_mlwa_workflows.py;tools/mlwa_drivers/;workflows/mlwa/06..15,inline_mlwa_workflows.py --check fails due to stale tools/mlwa_drivers/,False,OPEN
+RISK-07,MEDIUM,experiments/mlwa/objectives.py;experiments/mlwa/config.py,Stelter et al. NLDL 2026 exp_MSE quarantined as BLOCKED_BY_REFERENCE,True,OPEN
+RISK-08,MEDIUM,experiments/mlwa/runner_utils.py,estimate_unit_storage_mb uses 52.0M params instead of actual 74.02M for dual_branch_mil_v1,False,OPEN
+RISK-09,MEDIUM,workflows/mlwa/10_pooled_heads_completion.py;outputs/mlwa_pooled_audit/POOLED_HEADS_STATUS.json,Local pooled 5-head checkpoints are epoch=1 smoke weights (PENDING_ASSETS),True,OPEN
+RISK-10,MEDIUM,experiments/mlwa/data_contract.py;experiments/mlwa/evaluator.py,"35,474 grouping keys remain legacy_unverified; patient_cluster CIs NOT_ESTIMABLE",False,OPEN
+RISK-11,MEDIUM,docs/mlwa/validation_report.md;specs/006-mlwa-coverage-audit-baselines/tasks.md,Spec 006 validation_report.md absent and final validation checkboxes open at HEAD,False,OPEN
+RISK-12,LOW,config.py;models/heads/clm.py;evaluation/checkpoint_reference/losses_and_heads.py,Legacy registered_cohorts alphabetical ordering and legacy CLM/fusion attribute differences,False,OPEN
+RISK-13,LOW,models/attention/quadrant_tokens.py;experiments/mlwa/models_adapters.py,33.59M-param QuadrantTokenAggregator and unchunked 768 training patches drive VRAM demand,True,OPEN
+RISK-14,INFORMATIONAL,experiments/mlwa/runner_utils.py,SyntheticDRDataset uses 64x64 images/32x32 patches strictly isolated as TEST_ONLY_SYNTHETIC,False,CLOSED

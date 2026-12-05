@@ -1,0 +1,6 @@
+artifact_path,benchmark_type,valid_for_gpu_cost,device,fold_id,cohort,mean_step_seconds,mean_data_seconds,mean_patches_per_image,peak_vram_mb,projected_single_run_hours,note
+outputs/mlwa_nb_parity_check/06/pilot_fold_1_idrid.json,SYNTHETIC_SMOKE_CPU_ONLY,False,CPU,1,idrid,0.9808868500113022,0.0006617499893764034,4.0,0.0,5.014511552113334,Tiny synthetic 64x64 K=4 CPU fixture; INVALID for GPU estimates
+outputs/mlwa_nb_parity_check/06/pilot_fold_4_eyepacs.json,SYNTHETIC_SMOKE_CPU_ONLY,False,CPU,4,eyepacs,1.8615444500028389,0.0187047000072198,4.0,0.0,3.47384878197752,Tiny synthetic 64x64 K=4 CPU fixture; INVALID for GPU estimates
+outputs/mlwa_smoke_test_only/06/pilot_fold_1_idrid.json,SYNTHETIC_SMOKE_CPU_ONLY,False,CPU,1,idrid,0.6011637000046903,0.000797100001364015,4.0,0.0,3.0732824263573115,Tiny synthetic 64x64 K=4 CPU fixture; INVALID for GPU estimates
+outputs/mlwa_smoke_test_only/06/pilot_fold_4_eyepacs.json,SYNTHETIC_SMOKE_CPU_ONLY,False,CPU,4,eyepacs,1.0448055000015302,0.007763200002955273,4.0,0.0,1.9497231525028555,Tiny synthetic 64x64 K=4 CPU fixture; INVALID for GPU estimates
+PENDING_LIVE_CUDA_BENCHMARK,REAL_DATA_CUDA_GPU,True,PENDING_GPU_BENCHMARK,4;1,eyepacs;idrid,,,,,,Required from NB06-09 MODE=resource_benchmark on Colab/Vast.ai CUDA

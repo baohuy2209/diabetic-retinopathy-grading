@@ -1,0 +1,23 @@
+model_key,stage,architecture_id,entry_point,head_class,fusion_or_proj,uses_local_branch,total_params,trainable_params,frozen_params,cpu_eval_forward_sec_b2,status
+dmip_v0,DMIP,v0,models/variants/v0.py:build_v0_model,SoftmaxCEHead,2048->512->512,False,24824389,24824389,0,0.6521,IMPLEMENTED
+dmip_v1,DMIP,v1,models/variants/v1.py:build_v1_model,SoftmaxCEHead,4608->512->512,True,30470722,30470722,0,1.5085,IMPLEMENTED
+dmip_v2,DMIP,v2,models/variants/v2.py:build_v2_model,SoftmaxCEHead,6656->512->512,True,74022564,74022564,0,2.8992,IMPLEMENTED
+dmip_v3,DMIP,v3,models/variants/v3.py:build_v3_model,CumulativeLinkModelQWKHead,6656->512->512,True,74020515,74020515,0,4.185,IMPLEMENTED
+dmip_resnet50_ablation_clm,DMIP_Pooled,ablation,models/full_model.py:ResNet50AblationModel,CumulativeLinkModelQWKHead,2048->512,False,24558660,24558660,0,2.5298,IMPLEMENTED
+ckpt_ref_dual_branch_128,Thesis_P0,v2_v3_backbone,evaluation/checkpoint_reference/models.py:DualBranchMILModel,external,6656->512->512 (fusion_layer),True,74019999,74019999,0,3.8911,IMPLEMENTED
+mlwa_primary_softmax,MLWA,dual_branch_mil_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalSoftmaxHead,6656->512->512,True,74022564,74022564,0,5.2376,IMPLEMENTED
+mlwa_primary_clm_cloglog,MLWA,dual_branch_mil_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCLMHead(cloglog),6656->512->512,True,74020515,74020515,0,4.8468,IMPLEMENTED
+mlwa_primary_clm_logit,MLWA,dual_branch_mil_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCLMHead(logit),6656->512->512,True,74020515,74020515,0,6.628,IMPLEMENTED
+mlwa_primary_coral,MLWA,dual_branch_mil_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCORALHead,6656->512->512,True,74020515,74020515,0,7.3681,IMPLEMENTED
+mlwa_primary_corn,MLWA,dual_branch_mil_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCORNHead,6656->512->512,True,74022051,74022051,0,7.2076,IMPLEMENTED
+mlwa_fallback_softmax,MLWA_Fallback,global_resnet50_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalSoftmaxHead,2048->512,False,24560709,24560709,0,2.348,IMPLEMENTED
+mlwa_fallback_clm_cloglog,MLWA_Fallback,global_resnet50_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCLMHead(cloglog),2048->512,False,24558660,24558660,0,2.2473,IMPLEMENTED
+mlwa_fallback_clm_logit,MLWA_Fallback,global_resnet50_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCLMHead(logit),2048->512,False,24558660,24558660,0,2.2842,IMPLEMENTED
+mlwa_fallback_coral,MLWA_Fallback,global_resnet50_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCORALHead,2048->512,False,24558660,24558660,0,2.1276,IMPLEMENTED
+mlwa_fallback_corn,MLWA_Fallback,global_resnet50_v1,experiments/mlwa/models_adapters.py:JournalGradingModel,JournalCORNHead,2048->512,False,24560196,24560196,0,2.2015,IMPLEMENTED
+pooled_adapter_Softmax_CE,MLWA_NB10,pooled_resnet50_stem_proj_v1,experiments/mlwa/models_adapters.py:PooledResNet50StemProjAdapter,LegacySoftmaxCEHead,2048->512,False,24560709,24560709,0,2.162,IMPLEMENTED
+pooled_adapter_Softmax_QWK,MLWA_NB10,pooled_resnet50_stem_proj_v1,experiments/mlwa/models_adapters.py:PooledResNet50StemProjAdapter,LegacySoftmaxQWKHead,2048->512,False,24560709,24560709,0,2.1665,IMPLEMENTED
+pooled_adapter_CORAL,MLWA_NB10,pooled_resnet50_stem_proj_v1,experiments/mlwa/models_adapters.py:PooledResNet50StemProjAdapter,LegacyCORALHead,2048->512,False,24558660,24558660,0,2.2335,IMPLEMENTED
+pooled_adapter_CORN,MLWA_NB10,pooled_resnet50_stem_proj_v1,experiments/mlwa/models_adapters.py:PooledResNet50StemProjAdapter,LegacyCORNHead,2048->512,False,24560196,24560196,0,2.1552,IMPLEMENTED
+pooled_adapter_CLM_QWK,MLWA_NB10,pooled_resnet50_stem_proj_v1,experiments/mlwa/models_adapters.py:PooledResNet50StemProjAdapter,LegacyCLMHead,2048->512,False,24558660,24558660,0,2.1777,IMPLEMENTED
+e3_brc_head,MLWA_E3,frozen_z_512,experiments/mlwa/brc.py:BoundedResidualCorrectionHead,BoundedResidualCorrectionHead,512->5,False,2565,2565,0,,IMPLEMENTED

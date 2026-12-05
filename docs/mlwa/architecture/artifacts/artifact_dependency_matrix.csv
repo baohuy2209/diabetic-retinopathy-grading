@@ -1,0 +1,9 @@
+artifact_or_stage,producer,consumers,current_state,blocking_impact
+docs/mlwa/analysis_plan.lock.json,python -m experiments.mlwa.plan freeze,NB07;NB08;NB09;NB10;NB11;NB13;NB15 (production),ABSENT (plan is DRAFT),Blocks all production runs
+native_cropped.zip + 18 LODO CSVs,External Dataset Archive / DMIP NB01,NB06;NB07;NB08;NB09;NB10,External to git repo (DR_INPUTS),Required for real benchmark & training
+result/p0_fp32_main_lodo_v1/,NB00 (P0 Replay),NB01;NB02;NB03;NB05;NB11;NB13;NB15,"EXECUTED (36/36 shards, G0=DIAGNOSTIC)",Read-only historical anchor
+E2 Checkpoints & z.npy (E2_A..D),NB07 (E2 Production),NB08 (reuses E2_D);NB09 (reuses E2_A);NB11;NB13;NB15,PLANNED (smoke only),Primary MLWA training bottleneck
+E2b & E4 Checkpoints & z.npy,NB08;NB09,NB11;NB14 (G2 check);NB15,PLANNED (smoke only),Awaits E2/GPU budget
+NB11 Multi-Seed E0 & E1 Tables,NB11,NB12 (H3 gate);NB14 (G2 gate);NB15,IMPLEMENTED (awaits E2/E4),Determines E3 H3 & E6 G2 gates
+Pooled 5-Head 25-epoch Checkpoints,External DMIP NB04,NB10;NB15,PENDING_ASSETS (local files epoch=1),Blocks historical pooled 5-head completion
+GPU resource_benchmark JSONs,NB06..NB09 (MODE=resource_benchmark on CUDA),docs/mlwa/workload_inventory.json;13_EXPERIMENTAL_COST_MODEL,PENDING_GPU_BENCHMARK,Blocks empirical 15M VND cost validation

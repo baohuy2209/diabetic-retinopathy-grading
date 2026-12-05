@@ -1,0 +1,21 @@
+experiment_id,stage,status,entry_point,architecture_id,unique_gpu_runs,seeds,sampling_policy,reuses_anchor,gate_or_blocker,notes
+DMIP_LODO_V0_V3,DMIP,EXECUTED,workflows/dmip/05_lodo_component_analysis.py,V0..V3,24,42,quota_balanced,none,Archived single-seed reference,12 V2/V3 checkpoints replayed in P0
+DMIP_POOLED_5HEAD,DMIP,PENDING_ASSETS,workflows/dmip/04_pooled_head_ablation.py,ResNet50AblationModel,5,42,pooled_balanced,none,Local checkpoints are epoch=1 smoke weights,9079/8238/8075 pooled split
+P0_LODO_REPLAY,Thesis,EXECUTED,workflows/mlwa/00_P0_historical_reproduction.py,checkpoint_reference.DualBranchMILModel,0,42,quota_balanced,DMIP_LODO_V0_V3,G0_STATUS=DIAGNOSTIC (118 PASS / 74 DISCREPANCY),36/36 shards in result/p0_fp32_main_lodo_v1
+E0_LEGACY,Thesis,EXECUTED,workflows/mlwa/01_E0_decision_optimization_resume_v2.py,posthoc_decoder,0,42,quota_balanced,P0_LODO_REPLAY,legacy_unverified grouping keys,result/p0_fp32_main_lodo_v1_e0_resume_v2
+E1_LEGACY,Thesis,EXECUTED,workflows/mlwa/02_E1_representation_probes_resume_v2.py,linear_probe_l2,0,42,quota_balanced,P0_LODO_REPLAY,s_v3 (54.09%) > z_v3 (51.09%),result/p0_fp32_main_lodo_v1_e1_resume_v2
+THESIS_SUPP_03_05,Thesis,EXECUTED,workflows/mlwa/03_thesis_supplementary_analyses.py,posthoc_cpu_audit,0,42,quota_balanced,P0_LODO_REPLAY,Analysis C PARTIAL (missing archived image_id),54883 target Within-1 decomposition
+PILOT_PROFILE,MLWA,PLANNED,workflows/mlwa/06_journal_preflight_and_pilot.py,dual_branch_mil_v1,2,0,natural_source_train,none,PENDING_GPU_BENCHMARK (folds 4 and 1),NB06 CPU benchmark crashed at bs=12
+E2_FACTORIAL,MLWA,IMPLEMENTED,workflows/mlwa/07_E2_factorial_training.py,dual_branch_mil_v1,72,"0,1,2",natural_source_train,none,analysis_plan.md DRAFT + GPU budget,"4 cells (A,B,C,D) x 6 folds x 3 seeds"
+E2_FALLBACK,MLWA,IMPLEMENTED,workflows/mlwa/07_E2_factorial_training.py,global_resnet50_v1,72,"0,1,2",natural_source_train,none,Scenario D supervisor approval,Isolated under fallback_global_resnet50/
+E2_FALLBACK_CONFIRM,MLWA,IMPLEMENTED,workflows/mlwa/07_E2_factorial_training.py,dual_branch_mil_v1,36,"0,1,2 (or 0,1 = 24)",natural_source_train,none,APPR-FB-SEEDS-05 (seed=42 rejected),E2_FB_CONFIRM_V2 and E2_FB_CONFIRM_V3
+E2b_LINK_ABLATION,MLWA,IMPLEMENTED,workflows/mlwa/08_E2b_link_ablation.py,dual_branch_mil_v1,18,"0,1,2",natural_source_train,E2_D_clm_cloglog_nll_qwk,analysis_plan.md DRAFT (no fallback flag in NB08),CLM(logit) + NLL + QWK
+E4_MANDATORY,MLWA,IMPLEMENTED,workflows/mlwa/09_E4_imbalance_baselines.py,dual_branch_mil_v1,36,"0,1,2",natural_source_train,E2_A_softmax_ce,APPR-E4-01 Softmax vs V3 decision (no fallback flag in NB09),Cui CB-CE (18) + Menon Logit-Adj CE (18)
+E4_GALDRAN_OPTIN,MLWA,CONDITIONAL,workflows/mlwa/09_E4_imbalance_baselines.py,dual_branch_mil_v1,18,"0,1,2",natural_source_train,E2_A_softmax_ce,Disabled by default (APPR-OPT-GALDRAN-03),Galdran et al. MICCAI 2020 CSR
+E4_EXPMSE_BLOCKED,MLWA,UNKNOWN,experiments/mlwa/config.py,dual_branch_mil_v1,18,"0,1,2",natural_source_train,E2_A_softmax_ce,BLOCKED_BY_REFERENCE (NotImplementedError),Stelter et al. NLDL 2026 unverified offline
+NB10_POOLED_COMPLETION,MLWA,PENDING_ASSETS,workflows/mlwa/10_pooled_heads_completion.py,pooled_resnet50_stem_proj_v1,0,42,pooled_balanced,DMIP_POOLED_5HEAD,Missing 25-epoch checkpoints,5-head audit & replay
+E0_E1_JOURNAL,MLWA,IMPLEMENTED,workflows/mlwa/11_journal_decoders_and_probes.py,posthoc_decoder_and_probe,0,"0,1,2",natural_source_train,E2/E2b/E4,Awaits E2/E4 completions,"CPU decoders, CIBD, probes, stats"
+E3_BRC,MLWA,CONDITIONAL,workflows/mlwa/12_E3_bounded_residual.py,BoundedResidualCorrectionHead,0,"0,1,2",natural_source_train,E2/E1_JOURNAL,SKIPPED_GATE_NOT_MET (H3 closed),No production mode in NB12
+E5_PRIOR_ADAPTATION,MLWA,CONDITIONAL,workflows/mlwa/13_E5_unlabelled_prior_adaptation.py,transductive_em_bbse,0,"0,1,2",natural_source_train,P0 or E2,Opt-in ENABLE_E5=False,Segregated TRANSDUCTIVE_ADAPTATION
+E6_GENERALITY,MLWA,CONDITIONAL,workflows/mlwa/14_E6_generality.py,FrozenEncoderAdapter,0,"0,1,2",external_contract,E0_E1_JOURNAL,GATE_ONLY_AWAITING_SCIENTIFIC_SPEC (G2 closed),No production mode in NB14
+JOURNAL_REPORTS,MLWA,IMPLEMENTED,workflows/mlwa/15_journal_reports.py,reporting_synthesis,0,"0,1,2",read_only,P0/E0/E1/E2,Read-only synthesis,Verified-only CSV/PNG/PDF

@@ -1,0 +1,28 @@
+notebook_path,workflow_path,group,total_cells,code_cells,markdown_cells,import_cells,default_mode,modes_mentioned,notebook_code_sha256,build_notebooks_sync,inline_tool_sync
+notebooks/camera_ready/01_archived_predictions.ipynb,workflows/camera_ready/01_archived_predictions.py,camera_ready,12,8,4,"[2, 4, 6, 8, 10]",,,4908b8851a1c88072f307d92497f804f2cd020badd6f940fe9fec1fec2a14096,PASS,N/A
+notebooks/camera_ready/02_checkpoint_inference.ipynb,workflows/camera_ready/02_checkpoint_inference.py,camera_ready,20,12,8,"[2, 4, 6, 8, 10, 12, 14, 16, 18]",,,ea34464e4faaa1f3fc1e6e58cf412173c8ddbcae89113ffaa77774654301b30f,PASS,N/A
+notebooks/camera_ready/03_idrid_localization.ipynb,workflows/camera_ready/03_idrid_localization.py,camera_ready,33,19,14,"[2, 4, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31]",,,10baa7ef1b79bac5cfe5cda5d6ea510b8348e9a25828f5332b56095f1fd0c55f,PASS,N/A
+notebooks/camera_ready/04_patient_cluster.ipynb,workflows/camera_ready/04_patient_cluster.py,camera_ready,6,5,1,"[1, 3, 4]",,,,PASS,N/A
+notebooks/camera_ready/05_l4_fold_audit.ipynb,workflows/camera_ready/05_l4_fold_audit.py,camera_ready,31,29,2,"[2, 4, 5, 6, 8, 9, 10, 11, 22, 28, 29]",,,2b3ad538a5f71b189aa38d63b30e0ea37d72ea30614374dbc215dd9ff88a8dbe,PASS,N/A
+notebooks/camera_ready/06_publication_figures.ipynb,workflows/camera_ready/06_publication_figures.py,camera_ready,8,7,1,"[1, 3, 4, 5, 6]",,,,PASS,N/A
+notebooks/dmip/01_generate_lodo_manifests.ipynb,workflows/dmip/01_generate_lodo_manifests.py,dmip,10,9,1,"[1, 2]",,,,PASS,N/A
+notebooks/dmip/02_prepare_pooled_data.ipynb,workflows/dmip/02_prepare_pooled_data.py,dmip,15,9,6,"[1, 2]",,,,PASS,N/A
+notebooks/dmip/03_pooled_main_model.ipynb,workflows/dmip/03_pooled_main_model.py,dmip,89,51,38,"[1, 3, 6, 22, 24]",,,,PASS,N/A
+notebooks/dmip/04_pooled_head_ablation.ipynb,workflows/dmip/04_pooled_head_ablation.py,dmip,33,20,13,"[1, 3, 5, 29, 32]",,,,PASS,N/A
+notebooks/dmip/05_lodo_component_analysis.ipynb,workflows/dmip/05_lodo_component_analysis.py,dmip,36,28,8,"[1, 3, 5, 13]",,,,PASS,N/A
+notebooks/mlwa/00_P0_historical_reproduction.ipynb,workflows/mlwa/00_P0_historical_reproduction.py,mlwa,16,14,2,"[2, 3, 5, 6, 7, 11, 14]",,,68b299dc31bc0dc082ecfcba9b77ec2b8886bb3613f608632b56311d855b4442,PASS,N/A
+notebooks/mlwa/01_E0_decision_optimization_resume_v2.ipynb,workflows/mlwa/01_E0_decision_optimization_resume_v2.py,mlwa,11,8,3,"[2, 6, 7, 8, 10]",,,80940bc51a49dc5da4e5922bbde42cf4cca78b16e3605406dc3c0475bdd112dc,PASS,N/A
+notebooks/mlwa/02_E1_representation_probes_resume_v2.ipynb,workflows/mlwa/02_E1_representation_probes_resume_v2.py,mlwa,11,8,3,"[2, 6, 7, 8, 10]",,,3b75049b37a1317b994c302dfcbee53c4f409ea191b62fb08145db8e10173dc0,PASS,N/A
+notebooks/mlwa/03_thesis_supplementary_analyses.ipynb,workflows/mlwa/03_thesis_supplementary_analyses.py,mlwa,39,21,18,"[2, 3, 21]",,,acc2565e07e4b096a8d41479bbcc47e9a3dd22cf0b2d931866c52a8e10111168,PASS,N/A
+notebooks/mlwa/04_generate_thesis_figures.ipynb,workflows/mlwa/04_generate_thesis_figures.py,mlwa,20,12,8,"[2, 3, 18]",,,71542bbb2166002d44bb80e3b1b90da5e871c0445cf3183634c27186b2c208af,PASS,N/A
+notebooks/mlwa/05_within1_transition_decomposition.ipynb,workflows/mlwa/05_within1_transition_decomposition.py,mlwa,13,8,5,"[2, 3, 12]",,,(,PASS,N/A
+notebooks/mlwa/06_journal_preflight_and_pilot.ipynb,workflows/mlwa/06_journal_preflight_and_pilot.py,mlwa,89,43,46,[3],,dry_run;list_jobs;pilot;preflight;production;resource_benchmark;smoke,d406e77fb3b6268ebd8db031dcf7ea12f8df3ff3ccda342056aaaa35fcf9b465,PASS,DRIFTED
+notebooks/mlwa/07_E2_factorial_training.ipynb,workflows/mlwa/07_E2_factorial_training.py,mlwa,77,39,38,[3],,list_jobs;preflight;production;resource_benchmark;smoke,dc5ef7954da5d5336cef328107ac9e10f47bfaf0c23883aa0dd7741fd45644e0,PASS,DRIFTED
+notebooks/mlwa/08_E2b_link_ablation.ipynb,workflows/mlwa/08_E2b_link_ablation.py,mlwa,75,38,37,[3],,list_jobs;preflight;production;resource_benchmark;smoke,94cda5c70e23955e9e8fc49e0ee27824cabfdba393df5e766d4d71da3ea720f5,PASS,DRIFTED
+notebooks/mlwa/09_E4_imbalance_baselines.ipynb,workflows/mlwa/09_E4_imbalance_baselines.py,mlwa,75,38,37,[3],,list_jobs;preflight;production;resource_benchmark;smoke,b35cfb4fbfbdb26260013cecccffccad22134a6945abf62d757e45fad0e37e32,PASS,DRIFTED
+notebooks/mlwa/10_pooled_heads_completion.ipynb,workflows/mlwa/10_pooled_heads_completion.py,mlwa,48,24,24,[3],,list_jobs;preflight;production;resource_benchmark;smoke,53be3320496809d1628e287b0998ebf342e8fb6b816966dba9bcd88630d0faa1,PASS,DRIFTED
+notebooks/mlwa/11_journal_decoders_and_probes.ipynb,workflows/mlwa/11_journal_decoders_and_probes.py,mlwa,26,13,13,[3],,list_jobs;preflight;production;resource_benchmark;smoke,bbe5d10d42365012a572f82223786ae8d5953453f17e3518ab5a55c5a89c70b7,PASS,DRIFTED
+notebooks/mlwa/12_E3_bounded_residual.ipynb,workflows/mlwa/12_E3_bounded_residual.py,mlwa,32,16,16,[3],,list_jobs;preflight;production;resource_benchmark;smoke,143f6f93dc6e968fbaee49e7711670a0a8174241f4f600109fd946e0ed7109ec,PASS,DRIFTED
+notebooks/mlwa/13_E5_unlabelled_prior_adaptation.ipynb,workflows/mlwa/13_E5_unlabelled_prior_adaptation.py,mlwa,26,13,13,[3],,list_jobs;preflight;production;resource_benchmark;smoke,ccdd212579e9260adb26955b4bc324f40cf3c6e27c7007e80b38c1ef8096772f,PASS,DRIFTED
+notebooks/mlwa/14_E6_generality.ipynb,workflows/mlwa/14_E6_generality.py,mlwa,21,10,11,[3],,list_jobs;preflight;production;resource_benchmark;smoke,d1d6ab623d2da5f55258a1fd1b4ce0012f4ec5e74b1c90fb6b011f8e0b281b6c,PASS,DRIFTED
+notebooks/mlwa/15_journal_reports.ipynb,workflows/mlwa/15_journal_reports.py,mlwa,26,13,13,[3],,list_jobs;preflight;production;resource_benchmark;smoke,16ec299ae76d7baba2ba7181b96769d57d0f74b4b3528a6c078fa9f4b1f1de61,PASS,DRIFTED

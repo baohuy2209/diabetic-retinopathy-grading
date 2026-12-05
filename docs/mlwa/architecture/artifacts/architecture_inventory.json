@@ -1,0 +1,1213 @@
+{
+  "schema": "mlwa_architecture_inventory_v1",
+  "audit_timestamp_utc": "2026-12-05T14:25:45Z",
+  "git_commit": "fd34a1d4bc7077de4d3f31bd2a38d8796fbf08fc",
+  "git_branch": "main",
+  "working_tree_dirty_count": 0,
+  "repository_counts": {
+    "dir_file_counts": {
+      ".agents": 1071,
+      ".gitattributes": 1,
+      ".gitignore": 1,
+      ".specify": 19,
+      "AGENTS.md": 1,
+      "config.py": 1,
+      "configs": 1,
+      "data": 29,
+      "dist": 2,
+      "docs": 17,
+      "evaluation": 16,
+      "experiments": 24,
+      "explainability": 5,
+      "LICENSE": 1,
+      "losses": 3,
+      "models": 21,
+      "notebooks": 27,
+      "outputs": 152,
+      "paths.py": 1,
+      "pyproject.toml": 1,
+      "README.md": 1,
+      "README_MLWA_EXPERIMENTS.md": 1,
+      "result": 3612,
+      "skills": 1071,
+      "skills-lock.json": 1,
+      "specs": 25,
+      "tests": 11,
+      "tools": 13,
+      "training": 5,
+      "utils": 5,
+      "visualization": 2,
+      "workflows": 27
+    },
+    "notebooks_total": 27,
+    "models_measured": 23,
+    "job_matrix_total_rows": 254
+  },
+  "models_measured": {
+    "dmip_v0": {
+      "total_params": 24824389,
+      "trainable_params": 24824389,
+      "frozen_params": 0,
+      "submodules": {
+        "backbone": {
+          "total": 24821824,
+          "trainable": 24821824,
+          "frozen": 0
+        },
+        "backbone.global_branch": {
+          "total": 23508032,
+          "trainable": 23508032,
+          "frozen": 0
+        },
+        "backbone.global_branch.non_local": null,
+        "backbone.global_branch.cbam": null,
+        "backbone.global_branch.quadrant_agg": null,
+        "backbone.local_mil_branch": null,
+        "backbone.local_mil_branch.features": null,
+        "backbone.local_mil_branch.gated_pool": null,
+        "backbone.fusion": {
+          "total": 1313792,
+          "trainable": 1313792,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2565,
+          "trainable": 2565,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 0.6521
+    },
+    "dmip_v1": {
+      "total_params": 30470722,
+      "trainable_params": 30470722,
+      "frozen_params": 0,
+      "submodules": {
+        "backbone": {
+          "total": 30468157,
+          "trainable": 30468157,
+          "frozen": 0
+        },
+        "backbone.global_branch": {
+          "total": 23508032,
+          "trainable": 23508032,
+          "frozen": 0
+        },
+        "backbone.global_branch.non_local": null,
+        "backbone.global_branch.cbam": null,
+        "backbone.global_branch.quadrant_agg": null,
+        "backbone.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "backbone.fusion": {
+          "total": 2624512,
+          "trainable": 2624512,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2565,
+          "trainable": 2565,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 1.5085
+    },
+    "dmip_v2": {
+      "total_params": 74022564,
+      "trainable_params": 74022564,
+      "frozen_params": 0,
+      "submodules": {
+        "backbone": {
+          "total": 74019999,
+          "trainable": 74019999,
+          "frozen": 0
+        },
+        "backbone.global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "backbone.global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "backbone.global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "backbone.global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "backbone.fusion": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2565,
+          "trainable": 2565,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.8992
+    },
+    "dmip_v3": {
+      "total_params": 74020515,
+      "trainable_params": 74020515,
+      "frozen_params": 0,
+      "submodules": {
+        "backbone": {
+          "total": 74019999,
+          "trainable": 74019999,
+          "frozen": 0
+        },
+        "backbone.global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "backbone.global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "backbone.global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "backbone.global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "backbone.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "backbone.fusion": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 4.185
+    },
+    "dmip_resnet50_ablation_clm": {
+      "total_params": 24558660,
+      "trainable_params": 24558660,
+      "frozen_params": 0,
+      "submodules": {
+        "stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.5298
+    },
+    "ckpt_ref_dual_branch_128": {
+      "total_params": 74019999,
+      "trainable_params": 74019999,
+      "frozen_params": 0,
+      "submodules": {
+        "global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "fusion_layer": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 3.8911
+    },
+    "mlwa_primary_softmax": {
+      "total_params": 74022564,
+      "trainable_params": 74022564,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 74019999,
+          "trainable": 74019999,
+          "frozen": 0
+        },
+        "encoder.global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "encoder.global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "encoder.global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "encoder.global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "encoder.fusion": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2565,
+          "trainable": 2565,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 5.2376
+    },
+    "mlwa_primary_clm_cloglog": {
+      "total_params": 74020515,
+      "trainable_params": 74020515,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 74019999,
+          "trainable": 74019999,
+          "frozen": 0
+        },
+        "encoder.global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "encoder.global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "encoder.global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "encoder.global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "encoder.fusion": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 4.8468
+    },
+    "mlwa_primary_clm_logit": {
+      "total_params": 74020515,
+      "trainable_params": 74020515,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 74019999,
+          "trainable": 74019999,
+          "frozen": 0
+        },
+        "encoder.global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "encoder.global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "encoder.global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "encoder.global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "encoder.fusion": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 6.628
+    },
+    "mlwa_primary_coral": {
+      "total_params": 74020515,
+      "trainable_params": 74020515,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 74019999,
+          "trainable": 74019999,
+          "frozen": 0
+        },
+        "encoder.global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "encoder.global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "encoder.global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "encoder.global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "encoder.fusion": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 7.3681
+    },
+    "mlwa_primary_corn": {
+      "total_params": 74022051,
+      "trainable_params": 74022051,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 74019999,
+          "trainable": 74019999,
+          "frozen": 0
+        },
+        "encoder.global_branch": {
+          "total": 66011298,
+          "trainable": 66011298,
+          "frozen": 0
+        },
+        "encoder.global_branch.non_local": {
+          "total": 8393728,
+          "trainable": 8393728,
+          "frozen": 0
+        },
+        "encoder.global_branch.cbam": {
+          "total": 524386,
+          "trainable": 524386,
+          "frozen": 0
+        },
+        "encoder.global_branch.quadrant_agg": {
+          "total": 33585152,
+          "trainable": 33585152,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch": {
+          "total": 4335613,
+          "trainable": 4335613,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.features": {
+          "total": 4007548,
+          "trainable": 4007548,
+          "frozen": 0
+        },
+        "encoder.local_mil_branch.gated_pool": {
+          "total": 328065,
+          "trainable": 328065,
+          "frozen": 0
+        },
+        "encoder.fusion": {
+          "total": 3673088,
+          "trainable": 3673088,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2052,
+          "trainable": 2052,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 7.2076
+    },
+    "mlwa_fallback_softmax": {
+      "total_params": 24560709,
+      "trainable_params": 24560709,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 24558144,
+          "trainable": 24558144,
+          "frozen": 0
+        },
+        "encoder.stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "encoder.layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "encoder.layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "encoder.layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "encoder.layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "encoder.proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2565,
+          "trainable": 2565,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.348
+    },
+    "mlwa_fallback_clm_cloglog": {
+      "total_params": 24558660,
+      "trainable_params": 24558660,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 24558144,
+          "trainable": 24558144,
+          "frozen": 0
+        },
+        "encoder.stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "encoder.layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "encoder.layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "encoder.layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "encoder.layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "encoder.proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.2473
+    },
+    "mlwa_fallback_clm_logit": {
+      "total_params": 24558660,
+      "trainable_params": 24558660,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 24558144,
+          "trainable": 24558144,
+          "frozen": 0
+        },
+        "encoder.stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "encoder.layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "encoder.layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "encoder.layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "encoder.layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "encoder.proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.2842
+    },
+    "mlwa_fallback_coral": {
+      "total_params": 24558660,
+      "trainable_params": 24558660,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 24558144,
+          "trainable": 24558144,
+          "frozen": 0
+        },
+        "encoder.stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "encoder.layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "encoder.layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "encoder.layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "encoder.layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "encoder.proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.1276
+    },
+    "mlwa_fallback_corn": {
+      "total_params": 24560196,
+      "trainable_params": 24560196,
+      "frozen_params": 0,
+      "submodules": {
+        "encoder": {
+          "total": 24558144,
+          "trainable": 24558144,
+          "frozen": 0
+        },
+        "encoder.stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "encoder.layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "encoder.layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "encoder.layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "encoder.layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "encoder.proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2052,
+          "trainable": 2052,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.2015
+    },
+    "pooled_adapter_Softmax_CE": {
+      "total_params": 24560709,
+      "trainable_params": 24560709,
+      "frozen_params": 0,
+      "submodules": {
+        "stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2565,
+          "trainable": 2565,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.162
+    },
+    "pooled_adapter_Softmax_QWK": {
+      "total_params": 24560709,
+      "trainable_params": 24560709,
+      "frozen_params": 0,
+      "submodules": {
+        "stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2565,
+          "trainable": 2565,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.1665
+    },
+    "pooled_adapter_CORAL": {
+      "total_params": 24558660,
+      "trainable_params": 24558660,
+      "frozen_params": 0,
+      "submodules": {
+        "stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.2335
+    },
+    "pooled_adapter_CORN": {
+      "total_params": 24560196,
+      "trainable_params": 24560196,
+      "frozen_params": 0,
+      "submodules": {
+        "stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 2052,
+          "trainable": 2052,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.1552
+    },
+    "pooled_adapter_CLM_QWK": {
+      "total_params": 24558660,
+      "trainable_params": 24558660,
+      "frozen_params": 0,
+      "submodules": {
+        "stem": {
+          "total": 9536,
+          "trainable": 9536,
+          "frozen": 0
+        },
+        "layer1": {
+          "total": 215808,
+          "trainable": 215808,
+          "frozen": 0
+        },
+        "layer2": {
+          "total": 1219584,
+          "trainable": 1219584,
+          "frozen": 0
+        },
+        "layer3": {
+          "total": 7098368,
+          "trainable": 7098368,
+          "frozen": 0
+        },
+        "layer4": {
+          "total": 14964736,
+          "trainable": 14964736,
+          "frozen": 0
+        },
+        "proj": {
+          "total": 1050112,
+          "trainable": 1050112,
+          "frozen": 0
+        },
+        "head": {
+          "total": 516,
+          "trainable": 516,
+          "frozen": 0
+        }
+      },
+      "cpu_eval_forward_sec_b2": 2.1777
+    },
+    "e3_brc_head": {
+      "total_params": 2565,
+      "trainable_params": 2565,
+      "frozen_params": 0,
+      "submodules": null,
+      "cpu_eval_forward_sec_b2": null
+    },
+    "e3_unbounded_head": {
+      "total_params": 2565,
+      "trainable_params": 2565,
+      "frozen_params": 0,
+      "submodules": null,
+      "cpu_eval_forward_sec_b2": null
+    }
+  },
+  "workload_scenarios": {
+    "schema": "mlwa_workload_inventory_v1",
+    "benchmark_basis": "NOT_YET_BENCHMARKED_ON_TARGET_GPU",
+    "cost_policy": "NO_FABRICATED_GPU_HOURS_OR_USD",
+    "training_scenarios": {
+      "scenario_a_minimal_core": {
+        "label": "Scenario A — Minimal Core (E2 + E4 Mandatory)",
+        "components": {
+          "E2_2x2_factorial_primary": 72,
+          "E4_mandatory_softmax_cui_menon": 36
+        },
+        "reused_runs": {
+          "E2_A_softmax_ce_reused_by_E4": 18
+        },
+        "unique_gpu_training_runs": 108,
+        "executable_now_runs": 108,
+        "blocked_by_reference_runs": 0,
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      },
+      "scenario_b_recommended": {
+        "label": "Scenario B — Recommended (E2 + E2b + E4 Mandatory)",
+        "components": {
+          "E2_2x2_factorial_primary": 72,
+          "E2b_clm_logit_ablation": 18,
+          "E4_mandatory_softmax_cui_menon": 36
+        },
+        "reused_runs": {
+          "E2_A_reused_by_E4": 18,
+          "E2_D_reused_by_E2b": 18
+        },
+        "unique_gpu_training_runs": 126,
+        "executable_now_runs": 126,
+        "blocked_by_reference_runs": 0,
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      },
+      "scenario_c_extended": {
+        "label": "Scenario C — Extended (Scenario B + Optional Distance-Aware E4 Baselines)",
+        "components": {
+          "E2_2x2_factorial_primary": 72,
+          "E2b_clm_logit_ablation": 18,
+          "E4_mandatory_softmax_cui_menon": 36,
+          "E4_optional_galdran_csr_ce": 18,
+          "E4_optional_exp_mse_BLOCKED_BY_REFERENCE": 18
+        },
+        "unique_gpu_training_runs": 162,
+        "executable_now_runs": 144,
+        "blocked_by_reference_runs": 18,
+        "blocked_note": "Stelter et al. (NLDL 2026) exp_MSE (+18 runs) is BLOCKED_BY_REFERENCE until primary equation/code is verified.",
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      },
+      "scenario_d_fallback": {
+        "label": "Scenario D — Computational Fallback (Global ResNet-50 + Full-Arch Confirmation)",
+        "components": {
+          "E2_fallback_global_resnet50": 72,
+          "E2_fallback_confirm_2seed_sec73": 24,
+          "E2_fallback_confirm_3seed_plan31": 36
+        },
+        "unique_gpu_training_runs_sec73_2seed": 96,
+        "unique_gpu_training_runs_plan31_3seed": 108,
+        "historical_seed42_reusable": false,
+        "historical_seed42_verdict": "INCOMPATIBLE_WITH_CONFIRMATION_SEEDS",
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      }
+    },
+    "non_training_categories": {
+      "inference_and_feature_extraction": {
+        "description": "Per-checkpoint target/source_val inference, probability caching, and 512-D latent feature extraction (z.npy) + pooled 5-head replay (PENDING_ASSETS).",
+        "notebooks": [
+          "06_journal_preflight_and_pilot.ipynb",
+          "07..09 (post-train eval)",
+          "10_pooled_heads_completion.ipynb"
+        ],
+        "compute_device": "GPU preferred (CPU fallback possible for small caches)",
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      },
+      "head_only_training_e3": {
+        "description": "E3 Bounded Residual Correction (BRC) on frozen 512-D latent z — strictly gated by H3 (currently SKIPPED_GATE_NOT_MET).",
+        "notebooks": [
+          "12_E3_bounded_residual.ipynb"
+        ],
+        "compute_device": "CPU or lightweight GPU (cached z.npy)",
+        "gate_status": "SKIPPED_GATE_NOT_MET",
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      },
+      "statistical_and_cpu_analyses_e0_e1_e5_reports": {
+        "description": "Journal E0 decoders/CIBD, E1 linear probes + permutation controls, opt-in E5 Saerens EM/BBSE, hierarchical aggregation, bootstrap CIs, and manuscript reports.",
+        "notebooks": [
+          "11_journal_decoders_and_probes.ipynb",
+          "13_E5_unlabelled_prior_adaptation.ipynb",
+          "15_journal_reports.ipynb"
+        ],
+        "compute_device": "CPU-only (no GPU training)",
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      },
+      "conditional_or_gated_e6": {
+        "description": "E6 External Ordinal Generality (gated by G2; currently GATE_ONLY_AWAITING_SCIENTIFIC_SPEC).",
+        "notebooks": [
+          "14_E6_generality.ipynb"
+        ],
+        "compute_device": "Conditional (not allocated until G2 opens and external spec approved)",
+        "gate_status": "GATE_ONLY_AWAITING_SCIENTIFIC_SPEC",
+        "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+        "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+      }
+    }
+  },
+  "real_gpu_benchmark_status": "PENDING_GPU_BENCHMARK",
+  "real_gpu_metrics": null,
+  "analysis_plan_status": "DRAFT",
+  "analysis_plan_lock_present": false,
+  "risk_counts_by_severity": {
+    "CRITICAL": 2,
+    "HIGH": 4,
+    "MEDIUM": 5,
+    "LOW": 2,
+    "INFORMATIONAL": 1
+  }
+}
