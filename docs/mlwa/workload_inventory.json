@@ -1,0 +1,113 @@
+{
+  "schema": "mlwa_workload_inventory_v1",
+  "benchmark_basis": "NOT_YET_BENCHMARKED_ON_TARGET_GPU",
+  "cost_policy": "NO_FABRICATED_GPU_HOURS_OR_USD",
+  "training_scenarios": {
+    "scenario_a_minimal_core": {
+      "label": "Scenario A — Minimal Core (E2 + E4 Mandatory)",
+      "components": {
+        "E2_2x2_factorial_primary": 72,
+        "E4_mandatory_softmax_cui_menon": 36
+      },
+      "reused_runs": {
+        "E2_A_softmax_ce_reused_by_E4": 18
+      },
+      "unique_gpu_training_runs": 108,
+      "executable_now_runs": 108,
+      "blocked_by_reference_runs": 0,
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    },
+    "scenario_b_recommended": {
+      "label": "Scenario B — Recommended (E2 + E2b + E4 Mandatory)",
+      "components": {
+        "E2_2x2_factorial_primary": 72,
+        "E2b_clm_logit_ablation": 18,
+        "E4_mandatory_softmax_cui_menon": 36
+      },
+      "reused_runs": {
+        "E2_A_reused_by_E4": 18,
+        "E2_D_reused_by_E2b": 18
+      },
+      "unique_gpu_training_runs": 126,
+      "executable_now_runs": 126,
+      "blocked_by_reference_runs": 0,
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    },
+    "scenario_c_extended": {
+      "label": "Scenario C — Extended (Scenario B + Optional Distance-Aware E4 Baselines)",
+      "components": {
+        "E2_2x2_factorial_primary": 72,
+        "E2b_clm_logit_ablation": 18,
+        "E4_mandatory_softmax_cui_menon": 36,
+        "E4_optional_galdran_csr_ce": 18,
+        "E4_optional_exp_mse_BLOCKED_BY_REFERENCE": 18
+      },
+      "unique_gpu_training_runs": 162,
+      "executable_now_runs": 144,
+      "blocked_by_reference_runs": 18,
+      "blocked_note": "Stelter et al. (NLDL 2026) exp_MSE (+18 runs) is BLOCKED_BY_REFERENCE until primary equation/code is verified.",
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    },
+    "scenario_d_fallback": {
+      "label": "Scenario D — Computational Fallback (Global ResNet-50 + Full-Arch Confirmation)",
+      "components": {
+        "E2_fallback_global_resnet50": 72,
+        "E2_fallback_confirm_2seed_sec73": 24,
+        "E2_fallback_confirm_3seed_plan31": 36
+      },
+      "unique_gpu_training_runs_sec73_2seed": 96,
+      "unique_gpu_training_runs_plan31_3seed": 108,
+      "historical_seed42_reusable": false,
+      "historical_seed42_verdict": "INCOMPATIBLE_WITH_CONFIRMATION_SEEDS",
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    }
+  },
+  "non_training_categories": {
+    "inference_and_feature_extraction": {
+      "description": "Per-checkpoint target/source_val inference, probability caching, and 512-D latent feature extraction (z.npy) + pooled 5-head replay (PENDING_ASSETS).",
+      "notebooks": [
+        "06_journal_preflight_and_pilot.ipynb",
+        "07..09 (post-train eval)",
+        "10_pooled_heads_completion.ipynb"
+      ],
+      "compute_device": "GPU preferred (CPU fallback possible for small caches)",
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    },
+    "head_only_training_e3": {
+      "description": "E3 Bounded Residual Correction (BRC) on frozen 512-D latent z — strictly gated by H3 (currently SKIPPED_GATE_NOT_MET).",
+      "notebooks": [
+        "12_E3_bounded_residual.ipynb"
+      ],
+      "compute_device": "CPU or lightweight GPU (cached z.npy)",
+      "gate_status": "SKIPPED_GATE_NOT_MET",
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    },
+    "statistical_and_cpu_analyses_e0_e1_e5_reports": {
+      "description": "Journal E0 decoders/CIBD, E1 linear probes + permutation controls, opt-in E5 Saerens EM/BBSE, hierarchical aggregation, bootstrap CIs, and manuscript reports.",
+      "notebooks": [
+        "11_journal_decoders_and_probes.ipynb",
+        "13_E5_unlabelled_prior_adaptation.ipynb",
+        "15_journal_reports.ipynb"
+      ],
+      "compute_device": "CPU-only (no GPU training)",
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    },
+    "conditional_or_gated_e6": {
+      "description": "E6 External Ordinal Generality (gated by G2; currently GATE_ONLY_AWAITING_SCIENTIFIC_SPEC).",
+      "notebooks": [
+        "14_E6_generality.ipynb"
+      ],
+      "compute_device": "Conditional (not allocated until G2 opens and external spec approved)",
+      "gate_status": "GATE_ONLY_AWAITING_SCIENTIFIC_SPEC",
+      "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+      "estimated_cost_usd": "PENDING_GPU_BENCHMARK"
+    }
+  }
+}

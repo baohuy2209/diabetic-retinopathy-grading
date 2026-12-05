@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
+import os
+import platform
+import subprocess
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -383,3 +389,331 @@ def run_real_dataloader_sanity_check(
             }
         )
     return {"status": "SANITY_OK", "folds_checked": list(folds), "batches": reports}
+
+
+def get_vcpu_count() -> int:
+    """Return effective vCPU count, honoring Linux cgroup CPU quota when present."""
+    host_cpus = int(os.cpu_count() or 1)
+    if platform.system().lower() == "linux":
+        try:
+            cg2 = Path("/sys/fs/cgroup/cpu.max")
+            if cg2.is_file():
+                parts = cg2.read_text(encoding="utf-8").strip().split()
+                if len(parts) == 2 and parts[0] != "max":
+                    quota = int(parts[0])
+                    period = max(1, int(parts[1]))
+                    if quota > 0:
+                        return max(1, min(host_cpus, int(round(quota / float(period)))))
+            q_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+            p_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+            if q_p.is_file() and p_p.is_file():
+                quota = int(q_p.read_text(encoding="utf-8").strip())
+                period = max(1, int(p_p.read_text(encoding="utf-8").strip()))
+                if quota > 0:
+                    return max(1, min(host_cpus, int(round(quota / float(period)))))
+        except Exception:
+            pass
+    return host_cpus
+
+
+def _read_linux_proc_stat_totals() -> Optional[Tuple[int, int]]:
+    try:
+        line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+        parts = [int(x) for x in line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        return idle, total
+    except Exception:
+        return None
+
+
+def _read_windows_system_times() -> Optional[Tuple[int, int]]:
+    try:
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        def _ft_to_int(ft: _FILETIME) -> int:
+            return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+        k32 = ctypes.windll.kernel32
+        k32.GetSystemTimes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        k32.GetSystemTimes.restype = ctypes.c_int
+        ft_idle, ft_kernel, ft_user = _FILETIME(), _FILETIME(), _FILETIME()
+        ok = k32.GetSystemTimes(ctypes.byref(ft_idle), ctypes.byref(ft_kernel), ctypes.byref(ft_user))
+        if not ok:
+            return None
+        idle = _ft_to_int(ft_idle)
+        total = _ft_to_int(ft_kernel) + _ft_to_int(ft_user)
+        return idle, total
+    except Exception:
+        return None
+
+
+def sample_cpu_utilization_percent(interval_sec: float = 0.05) -> Dict[str, Any]:
+    """Sample host CPU utilization percentage using stdlib/ctypes with zero extra dependencies."""
+    vcpus = get_vcpu_count()
+    sys_name = platform.system().lower()
+    sleep_s = max(0.01, float(interval_sec))
+    if sys_name == "linux":
+        s1 = _read_linux_proc_stat_totals()
+        time.sleep(sleep_s)
+        s2 = _read_linux_proc_stat_totals()
+        if s1 is not None and s2 is not None and s2[1] > s1[1]:
+            d_idle = max(0, s2[0] - s1[0])
+            d_tot = s2[1] - s1[1]
+            pct = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / float(d_tot)))))
+            return {"vcpu_count": vcpus, "cpu_util_percent": round(pct, 2), "method": "linux_proc_stat"}
+    elif sys_name == "windows":
+        s1 = _read_windows_system_times()
+        time.sleep(sleep_s)
+        s2 = _read_windows_system_times()
+        if s1 is not None and s2 is not None and s2[1] > s1[1]:
+            d_idle = max(0, s2[0] - s1[0])
+            d_tot = s2[1] - s1[1]
+            pct = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / float(d_tot)))))
+            return {"vcpu_count": vcpus, "cpu_util_percent": round(pct, 2), "method": "windows_get_system_times"}
+    return {"vcpu_count": vcpus, "cpu_util_percent": None, "method": "unavailable"}
+
+
+def _linux_pid_rss_mb(pid: int) -> float:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                kb = int(line.split()[1])
+                return kb / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _linux_process_tree_pids(root_pid: int) -> List[int]:
+    seen: List[int] = [root_pid]
+    frontier: List[int] = [root_pid]
+    for _ in range(64):
+        if not frontier:
+            break
+        nxt: List[int] = []
+        for pid in frontier:
+            task_dir = Path(f"/proc/{pid}/task")
+            if not task_dir.is_dir():
+                continue
+            for tid_dir in task_dir.iterdir():
+                ch_file = tid_dir / "children"
+                if ch_file.is_file():
+                    try:
+                        for tok in ch_file.read_text(encoding="utf-8").split():
+                            cpid = int(tok)
+                            if cpid not in seen:
+                                seen.append(cpid)
+                                nxt.append(cpid)
+                    except Exception:
+                        pass
+        frontier = nxt
+    return seen
+
+
+def sample_host_ram_mb() -> Dict[str, Any]:
+    """Return process RSS, process-tree RSS, and host system RAM metrics in MB."""
+    sys_name = platform.system().lower()
+    pid = os.getpid()
+    if sys_name == "linux":
+        proc_rss = _linux_pid_rss_mb(pid)
+        tree_pids = _linux_process_tree_pids(pid)
+        tree_rss = sum(_linux_pid_rss_mb(p) for p in tree_pids)
+        tot_mb: Optional[float] = None
+        avail_mb: Optional[float] = None
+        used_mb: Optional[float] = None
+        try:
+            kv: Dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                parts = line.split(":")
+                if len(parts) == 2:
+                    kv[parts[0].strip()] = int(parts[1].strip().split()[0])
+            if "MemTotal" in kv:
+                tot_mb = kv["MemTotal"] / 1024.0
+            if "MemAvailable" in kv:
+                avail_mb = kv["MemAvailable"] / 1024.0
+            if tot_mb is not None and avail_mb is not None:
+                used_mb = max(0.0, tot_mb - avail_mb)
+        except Exception:
+            pass
+        return {
+            "process_rss_mb": round(proc_rss, 2),
+            "process_tree_rss_mb": round(max(proc_rss, tree_rss), 2),
+            "process_tree_count": len(tree_pids),
+            "system_ram_used_mb": round(used_mb, 2) if used_mb is not None else None,
+            "system_ram_total_mb": round(tot_mb, 2) if tot_mb is not None else None,
+            "system_ram_available_mb": round(avail_mb, 2) if avail_mb is not None else None,
+        }
+    if sys_name == "windows":
+        proc_rss = 0.0
+        tot_mb = None
+        avail_mb = None
+        used_mb = None
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                proc_rss = float(pmc.WorkingSetSize) / (1024.0 * 1024.0)
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+            k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+            ms = _MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                tot_mb = float(ms.ullTotalPhys) / (1024.0 * 1024.0)
+                avail_mb = float(ms.ullAvailPhys) / (1024.0 * 1024.0)
+                used_mb = max(0.0, tot_mb - avail_mb)
+        except Exception:
+            pass
+        return {
+            "process_rss_mb": round(proc_rss, 2),
+            "process_tree_rss_mb": round(proc_rss, 2),
+            "process_tree_count": 1,
+            "system_ram_used_mb": round(used_mb, 2) if used_mb is not None else None,
+            "system_ram_total_mb": round(tot_mb, 2) if tot_mb is not None else None,
+            "system_ram_available_mb": round(avail_mb, 2) if avail_mb is not None else None,
+        }
+    return {
+        "process_rss_mb": 0.0,
+        "process_tree_rss_mb": 0.0,
+        "process_tree_count": 1,
+        "system_ram_used_mb": None,
+        "system_ram_total_mb": None,
+        "system_ram_available_mb": None,
+    }
+
+
+def query_gpu_telemetry() -> Dict[str, Any]:
+    """Query CUDA peak memory and best-effort nvidia-smi GPU utilization percent."""
+    cuda_ok = bool(torch.cuda.is_available())
+    gpu_name = torch.cuda.get_device_name(0) if cuda_ok else None
+    alloc_peak = float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)) if cuda_ok else None
+    res_peak = float(torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)) if cuda_ok else None
+    gpu_util: Optional[float] = None
+    mem_used: Optional[float] = None
+    mem_total: Optional[float] = None
+    method = "torch_cuda_only" if cuda_ok else "no_cuda"
+    if cuda_ok:
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            first = out.splitlines()[0] if out else ""
+            parts = [p.strip() for p in first.split(",")]
+            if len(parts) >= 3:
+                gpu_util = float(parts[0])
+                mem_used = float(parts[1])
+                mem_total = float(parts[2])
+                method = "torch_cuda_and_nvidia_smi"
+        except Exception:
+            pass
+    return {
+        "cuda_available": cuda_ok,
+        "gpu_name": gpu_name,
+        "gpu_util_percent": round(gpu_util, 2) if gpu_util is not None else None,
+        "gpu_mem_used_mb": round(mem_used, 2) if mem_used is not None else None,
+        "gpu_mem_total_mb": round(mem_total, 2) if mem_total is not None else None,
+        "torch_allocated_peak_mb": round(alloc_peak, 2) if alloc_peak is not None else None,
+        "torch_reserved_peak_mb": round(res_peak, 2) if res_peak is not None else None,
+        "query_method": method,
+    }
+
+
+def estimate_unit_storage_mb(
+    arch_id: str,
+    n_epochs: int = 30,
+    n_val_images: int = 8000,
+    n_target_images: int = 10000,
+    feature_dim: int = 512,
+) -> Dict[str, Any]:
+    """Deterministic analytical storage estimate per completed training unit (in MB)."""
+    params_m = 24.6 if arch_id == "global_resnet50_v1" else 52.0
+    ckpt_best_mb = params_m * 4.0
+    ckpt_last_mb = params_m * 12.0
+    val_epochs_mb = (max(1, int(n_epochs)) * max(1, int(n_val_images)) * 140.0) / (1024.0 * 1024.0)
+    z_cache_mb = ((max(1, int(n_val_images)) + max(1, int(n_target_images))) * int(feature_dim) * 4.0) / (1024.0 * 1024.0)
+    final_preds_mb = ((max(1, int(n_val_images)) + max(1, int(n_target_images))) * 180.0) / (1024.0 * 1024.0)
+    provenance_mb = 1.0
+    total_mb = ckpt_best_mb + ckpt_last_mb + val_epochs_mb + z_cache_mb + final_preds_mb + provenance_mb
+    return {
+        "arch_id": arch_id,
+        "checkpoint_best_mb": round(ckpt_best_mb, 2),
+        "checkpoint_last_mb": round(ckpt_last_mb, 2),
+        "source_val_epochs_mb": round(val_epochs_mb, 2),
+        "feature_cache_z_mb": round(z_cache_mb, 2),
+        "final_predictions_mb": round(final_preds_mb, 2),
+        "provenance_json_mb": round(provenance_mb, 2),
+        "estimated_unit_storage_mb": round(total_mb, 2),
+        "estimation_basis": "analytical_formula_pending_measured_serialization",
+    }
+
+
+def build_diagnostic_sweep_configs(
+    base_cfg: JournalExperimentConfig,
+    sweep_pairs: Sequence[Tuple[int, int]],
+) -> List[Dict[str, Any]]:
+    """Build non-mutating diagnostic (batch_size, num_workers) sweep configs from a production config."""
+    out: List[Dict[str, Any]] = []
+    for bs, nw in sweep_pairs:
+        bs_i = int(bs)
+        nw_i = int(nw)
+        if bs_i <= 0 or nw_i < 0:
+            raise ValueError(f"Invalid diagnostic sweep pair (batch_size={bs_i}, num_workers={nw_i}).")
+        cloned_train = replace(base_cfg.training, batch_size=bs_i)
+        cloned_cfg = replace(
+            base_cfg,
+            run_id=f"{base_cfg.run_id}__diag_bs{bs_i}_nw{nw_i}",
+            training=cloned_train,
+            is_test_only=True,
+        )
+        cloned_cfg.validate()
+        out.append(
+            {
+                "batch_size": bs_i,
+                "num_workers": nw_i,
+                "config": cloned_cfg,
+                "diagnostic_only": True,
+                "production_batch_size": int(base_cfg.training.batch_size),
+            }
+        )
+    return out

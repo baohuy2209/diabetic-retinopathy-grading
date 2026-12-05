@@ -118,10 +118,20 @@ class JournalObjective(nn.Module):
                 "smoothing_used": smooth,
             }
 
-        # Precompute Galdran cost matrix M_{y, c} = |y - c|^p
+        # Precompute Galdran cost matrix M_{y, c} = |y - c|^p (with optional max-normalization)
         grid = torch.arange(5, dtype=torch.float32)
         cost_mat = torch.abs(grid.unsqueeze(1) - grid.unsqueeze(0)) ** float(spec.galdran_power)
+        if spec.galdran_normalize_cost:
+            cost_mat = cost_mat / cost_mat.max().clamp(min=1e-12)
         self.register_buffer("galdran_cost", cost_mat)
+        if spec.objective_id == "galdran_cost_sensitive_ce":
+            self.meta["galdran"] = {
+                "lambda": float(spec.galdran_lambda),
+                "power": int(spec.galdran_power),
+                "normalize_cost": bool(spec.galdran_normalize_cost),
+                "cost_matrix_max": float(cost_mat.max().item()),
+                "reference": "Galdran et al. (MICCAI 2020, arXiv:2010.00291; agaldran/cost_sensitive_loss_classification)",
+            }
 
     def compute(
         self,

@@ -175,7 +175,7 @@ def resolve_runtime_paths(
     # Asset defaults compatible with Notebook 00 (supporting both ZIP archives and directories)
     img_zip_cand = inputs / "native_cropped.zip"
     img_dir_cand = inputs / "native_cropped"
-    default_images = img_zip_cand if (img_zip_cand.is_file() or colab or not img_dir_cand.is_dir()) else img_dir_cand
+    default_images = img_zip_cand if img_zip_cand.is_file() else (img_dir_cand if img_dir_cand.is_dir() else img_zip_cand)
     images = _pick_env_or_override(
         ovr.get("images") if ovr.get("images") is not None else ovr.get("image_source"),
         ("DR_IMAGES", "DR_IMAGE_SOURCE"),
@@ -195,7 +195,7 @@ def resolve_runtime_paths(
 
     ckpt_zip_cand = inputs / "checkpoints.zip"
     ckpt_dir_cand = inputs / "checkpoints"
-    default_ckpts = ckpt_zip_cand if (ckpt_zip_cand.is_file() or colab or not ckpt_dir_cand.is_dir()) else ckpt_dir_cand
+    default_ckpts = ckpt_zip_cand if ckpt_zip_cand.is_file() else (ckpt_dir_cand if ckpt_dir_cand.is_dir() else ckpt_zip_cand)
     checkpoints = _pick_env_or_override(
         ovr.get("checkpoints") if ovr.get("checkpoints") is not None else ovr.get("checkpoint_source"),
         ("DR_CHECKPOINTS", "DR_CHECKPOINT_SOURCE"),

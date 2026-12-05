@@ -1,16 +1,51 @@
 # %% [markdown]
-# # 07 · E2 Controlled 2x2 Head x Objective Factorial Training
+# # 07 · E2 Controlled 2×2 Head × Objective Factorial Training (Standalone Colab)
 # 
-# > **Standalone Single-File Notebook**: All required modules are embedded directly below. Upload only this `.ipynb` file to Google Colab and run all cells (`Runtime -> Run all`); no repository clone or zip bundle is required.
+# - **Experiment**: `E2` controlled 2×2 factorial (`A=Softmax+CE`, `B=Softmax+CE+QWK`, `C=CLM(cloglog)+NLL`, `D=CLM(cloglog)+NLL+QWK`, 72 mandatory training units).
+# - **Modes**: `smoke` (offline `TEST_ONLY` CPU verification) | `preflight` (stage & verify 18 LODO manifests + images + plan) | `resource_benchmark` (source-only GPU/CPU timing & VRAM profiler) | `production` (requires frozen `analysis_plan.md` + lock, evaluates held-out target strictly after source-only selection).
+# - **Persistent Outputs**: `outputs/mlwa_journal/e2_factorial/` (`production`), `outputs/mlwa_journal_benchmarks/e2_factorial/` (`resource_benchmark`), `outputs/mlwa_journal_TEST_ONLY/e2_factorial/` (`smoke`).
 
 # %%
-NOTEBOOK_CODE_SHA256 = '58d349f16217ea53cb1eb00edfafae3c075ec6c6948b09067b9eabdfe96cf5d4'
+NOTEBOOK_CODE_SHA256 = 'dc5ef7954da5d5336cef328107ac9e10f47bfaf0c23883aa0dd7741fd45644e0'
+
+# %% [markdown]
+# ## Master Imports & Environment Bootstrap (Single Import Cell)
 
 # %%
+# ==============================================================================
+# MASTER IMPORTS (SINGLE IMPORT CELL FOR ENTIRE NOTEBOOK)
+# Execution order: stdlib -> runtime detect -> dep check/install -> 3p -> Colab
+# ==============================================================================
+
+# 1. Python standard library imports
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import ctypes
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
+import gc
+import hashlib
+import importlib.util
+import json
+import logging
+import math
 import os
+from pathlib import Path, PurePosixPath
+import platform
+import random
+import re
+import shutil
+import subprocess
 import sys
-from pathlib import Path
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from uuid import uuid4
+import warnings
+import zipfile
 
+# 2. Runtime detection
 IN_COLAB: bool = (
     'COLAB_RELEASE_TAG' in os.environ
     or 'COLAB_BACKEND_VERSION' in os.environ
@@ -21,55 +56,630 @@ IN_COLAB: bool = (
 def _running_in_notebook() -> bool:
     if 'ipykernel' not in sys.modules and 'google.colab' not in sys.modules:
         return False
-    try:
-        from IPython import get_ipython
-        ip = get_ipython()
+    ipy_mod = sys.modules.get('IPython')
+    if ipy_mod is not None and hasattr(ipy_mod, 'get_ipython'):
+        ip = ipy_mod.get_ipython()
         return ip is not None and ip.__class__.__name__ != 'TerminalInteractiveShell'
+    return 'google.colab' in sys.modules
+
+
+# 3. Dependency availability checks (never reinstall/upgrade PyTorch/NumPy/CUDA)
+_REQUIRED_PACKAGES: Dict[str, str] = {
+        "numpy": "numpy",
+        "pandas": "pandas",
+        "scipy": "scipy",
+        "sklearn": "scikit-learn",
+        "pyarrow": "pyarrow",
+        "tqdm": "tqdm",
+        "PIL": "Pillow",
+        "cv2": "opencv-python-headless",
+        "albumentations": "albumentations",
+        "torch": "torch",
+        "torchvision": "torchvision"
+}
+_missing_pkgs = [
+    pkg for mod, pkg in _REQUIRED_PACKAGES.items() if importlib.util.find_spec(mod) is None
+]
+
+# 4. Install only genuinely missing dependencies inside Colab
+if _missing_pkgs:
+    if IN_COLAB and os.environ.get('DR_SKIP_PIP_BOOTSTRAP', '0') != '1':
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install', *_missing_pkgs])
+    else:
+        raise ImportError(
+            f'Missing required Python packages: {_missing_pkgs}. '
+            'Install them before running this notebook.'
+        )
+
+# 5. Third-party scientific & deep-learning imports
+import numpy as np
+import pandas as pd
+import cv2
+import albumentations as A
+from PIL import Image
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision import models
+from torch.utils.data import Dataset, DataLoader
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from scipy.special import ndtr
+from scipy.stats import wilcoxon
+from sklearn.metrics import cohen_kappa_score, confusion_matrix, roc_auc_score, roc_curve
+from tqdm.auto import tqdm
+
+# 6. Conditional Google Colab & notebook display imports
+if IN_COLAB:
+    from google.colab import drive as _colab_drive
+else:
+    _colab_drive = None
+
+if _running_in_notebook():
+    try:
+        from IPython.display import display
     except Exception:
+        def display(*objs: Any) -> None:
+            for _obj in objs:
+                print(_obj)
+else:
+    def display(*objs: Any) -> None:
+        for _obj in objs:
+            print(_obj)
+
+if 'matplotlib.pyplot' in sys.modules:
+    try:
+        sys.modules['matplotlib.pyplot'].switch_backend('Agg')
+    except Exception:
+        pass
+
+_RUNTIME_ENV_VERSIONS: Dict[str, Any] = {
+    'python': platform.python_version(),
+    'platform': platform.platform(),
+    'in_colab': IN_COLAB,
+    'numpy': getattr(np, '__version__', 'unavailable'),
+    'pandas': getattr(pd, '__version__', 'unavailable'),
+}
+if 'torch' in globals():
+    _t = globals()['torch']
+    _RUNTIME_ENV_VERSIONS.update({
+        'torch': getattr(_t, '__version__', 'unavailable'),
+        'cuda_available': bool(_t.cuda.is_available()),
+        'cuda_device_count': int(_t.cuda.device_count()) if _t.cuda.is_available() else 0,
+        'cuda_device_name': _t.cuda.get_device_name(0) if _t.cuda.is_available() else None,
+    })
+if 'cv2' in globals():
+    _RUNTIME_ENV_VERSIONS['cv2'] = getattr(globals()['cv2'], '__version__', 'unavailable')
+if 'A' in globals():
+    _RUNTIME_ENV_VERSIONS['albumentations'] = getattr(globals()['A'], '__version__', 'unavailable')
+print('Master Imports OK | Environment versions:', json.dumps(_RUNTIME_ENV_VERSIONS, indent=2))
+
+# %% [markdown]
+# ## Configuration (Edit `MODE` & Overrides Here Before Runtime -> Run all)
+
+# %%
+# Single authoritative execution mode: ('smoke', 'preflight', 'list_jobs', 'resource_benchmark', 'production')
+MODE: str = os.environ.get('DR_NOTEBOOK_MODE', 'smoke')
+SMOKE: bool = (MODE == 'smoke')
+RUN_TAG: Optional[str] = os.environ.get('DR_RUN_TAG') or None
+OUTPUT_DIR: Optional[str] = (
+    os.environ.get('DR_SMOKE_DIR')
+    if SMOKE and os.environ.get('DR_SMOKE_DIR')
+    else os.environ.get('DR_OUTPUT_DIR')
+) or None
+DEVICE: str = os.environ.get('DR_DEVICE', 'auto')
+
+_VALID_MODES = ('smoke', 'preflight', 'list_jobs', 'resource_benchmark', 'production')
+if MODE not in _VALID_MODES:
+    raise ValueError(f"Unsupported MODE='{MODE}'. Expected one of {_VALID_MODES}.")
+
+# Explicit Path Overrides (leave None to use DR_* env vars & Notebook 00 Colab/Drive defaults)
+THESIS_ROOT_OVERRIDE: Optional[str] = None
+INPUTS_OVERRIDE: Optional[str] = None
+OUTPUTS_OVERRIDE: Optional[str] = None
+WORK_OVERRIDE: Optional[str] = None
+IMAGE_SOURCE_OVERRIDE: Optional[str] = None
+CHECKPOINT_SOURCE_OVERRIDE: Optional[str] = None
+FOLD_SOURCE_OVERRIDE: Optional[str] = None
+REFERENCE_PATH_OVERRIDE: Optional[str] = None
+PATIENT_MAP_OVERRIDE: Optional[str] = None
+P0_RUN_OVERRIDE: Optional[str] = None
+POOLED_CHECKPOINTS_OVERRIDE: Optional[str] = None
+POOLED_METADATA_OVERRIDE: Optional[str] = None
+JOURNAL_ROOT_OVERRIDE: Optional[str] = None
+PLAN_PATH_OVERRIDE: Optional[str] = None
+PLAN_LOCK_PATH_OVERRIDE: Optional[str] = None
+IMAGE_ROOT_OVERRIDE: Optional[str] = None
+MANIFEST_ROOT_OVERRIDE: Optional[str] = None
+
+# E2 Experiment Selection & Resource Settings
+CELLS: List[str] = ['A', 'B', 'C', 'D']
+FOLDS: List[int] = list(range(6))
+SEEDS: List[int] = [0, 1, 2]
+ARCH_TIER: str = 'primary_dual_branch'  # or 'fallback_global_resnet50'
+FALLBACK_CONFIRMATION_MODE: bool = False
+CONFIRM_SEEDS: List[int] = [0, 1]
+
+BENCHMARK_CELLS: List[str] = ['A', 'B', 'C', 'D']
+BENCHMARK_FOLDS: List[int] = [4, 1]
+BENCHMARK_SEEDS: List[int] = [0]
+WARMUP_STEPS: int = 5
+TRAIN_PROFILE_STEPS: int = 30
+VAL_PROFILE_STEPS: int = 10
+DIAGNOSTIC_SWEEP_PAIRS: List[Tuple[int, int]] = []
+ALLOW_CPU_BENCHMARK_DIAGNOSTIC: bool = os.environ.get('DR_ALLOW_CPU_BENCHMARK_DIAGNOSTIC', '0').lower() in ('1', 'true', 'yes')
+
+STAGE_DRIVE_DIR_TO_SSD: bool = False
+SHOW_PROGRESS: bool = True
+DATALOADER_NUM_WORKERS: int = 2 if IN_COLAB else 0
+PIN_MEMORY: bool = bool(torch.cuda.is_available())
+MOUNT_DRIVE_FOR_SMOKE: bool = True
+
+# %% [markdown]
+# ## Drive Mount, Runtime Path Resolution & Provenance Helpers
+
+# %%
+def _is_google_drive_mounted(mount_point: Path = Path('/content/drive')) -> bool:
+    """Verify Google Drive is genuinely mounted at mount_point (never fooled by a fake empty dir)."""
+    mp = Path(mount_point)
+    if not (mp / 'MyDrive').is_dir():
+        return False
+    try:
+        if os.path.ismount(str(mp)):
+            return True
+    except Exception:
+        pass
+    mounts_file = Path('/proc/mounts')
+    if mounts_file.is_file():
+        try:
+            mp_str = str(mp.resolve()) if mp.exists() else str(mp)
+            for line in mounts_file.read_text(encoding='utf-8', errors='ignore').splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and (parts[1] == str(mp) or parts[1] == mp_str):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_under_drive_root(target_path: Path, mount_point: Path = Path('/content/drive')) -> bool:
+    p_str = os.path.abspath(str(target_path)).replace('\\', '/').rstrip('/')
+    m_str = os.path.abspath(str(mount_point)).replace('\\', '/').rstrip('/')
+    p_posix = str(target_path).replace('\\', '/').rstrip('/')
+    return (
+        p_str == m_str
+        or p_str.startswith(m_str + '/')
+        or p_posix == '/content/drive'
+        or p_posix.startswith('/content/drive/')
+    )
+
+
+def _assert_drive_mounted_for_path(target_path: Path) -> None:
+    """Fail loudly rather than silently writing to an unmounted fake /content/drive directory in Colab."""
+    if not IN_COLAB:
+        return
+    if _is_under_drive_root(Path(target_path)) and not _is_google_drive_mounted():
+        raise RuntimeError(
+            f'Google Drive is not mounted at /content/drive, refusing persistent access to {str(target_path)!r}. '
+            'Wait for google.colab.drive.mount or set THESIS_ROOT_OVERRIDE/OUTPUTS_OVERRIDE/OUTPUT_DIR to local storage.'
+        )
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        Path(child).resolve().relative_to(Path(parent).resolve())
+        return True
+    except ValueError:
         return False
 
 
-def _setup_colab_environment() -> Path:
-    if IN_COLAB:
-        import importlib.util
-        import subprocess
-        deps = {
-            'numpy': 'numpy', 'pandas': 'pandas', 'scipy': 'scipy', 'sklearn': 'scikit-learn',
-            'pyarrow': 'pyarrow', 'torch': 'torch', 'torchvision': 'torchvision',
-            'cv2': 'opencv-python-headless', 'albumentations': 'albumentations',
-        }
-        missing = [pkg for mod, pkg in deps.items() if importlib.util.find_spec(mod) is None]
-        if missing:
-            subprocess.check_call([sys.executable, '-m', 'pip', 'install', *missing])
-        if not Path('/content/drive/MyDrive').is_dir():
-            from google.colab import drive
-            drive.mount('/content/drive')
-    return Path(os.environ.get('DR_ROOT', '/content/drive/MyDrive/dr_thesis' if IN_COLAB else Path.cwd())).resolve()
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ar = Path(a).resolve()
+    br = Path(b).resolve()
+    return ar == br or _is_subpath(ar, br) or _is_subpath(br, ar)
+
+
+def _validate_diagnostic_output_isolation(
+    mode: str,
+    mode_out: Path,
+    outputs_dir: Path,
+    journal_root: Path,
+    p0_run: Optional[Path],
+    production_dir: Path,
+) -> None:
+    """Reject smoke or resource_benchmark output paths that overlap historical or production directories."""
+    if mode not in ('smoke', 'resource_benchmark'):
+        return
+    protected: List[Tuple[str, Path]] = [
+        ('historical outputs/mlwa', outputs_dir / 'mlwa'),
+        ('production outputs/mlwa_journal', journal_root),
+        ('notebook production directory', production_dir),
+    ]
+    if p0_run is not None:
+        protected.append(('P0_RUN cache', p0_run))
+    for label, ppath in protected:
+        if _paths_overlap(mode_out, ppath):
+            raise ValueError(
+                f'Refusing MODE={mode!r} output directory {str(mode_out)!r}: overlaps {label} ({str(ppath)!r}).'
+            )
+
+
+def mount_google_drive_if_needed(mode: str = MODE, mount_for_smoke: bool = MOUNT_DRIVE_FOR_SMOKE) -> bool:
+    """Mount Google Drive in Colab and verify mount status before accessing persistent Drive assets."""
+    if not IN_COLAB:
+        return False
+    if mode == 'smoke' and not mount_for_smoke:
+        return _is_google_drive_mounted()
+    if not _is_google_drive_mounted():
+        if _colab_drive is None:
+            raise RuntimeError('Colab detected but google.colab.drive could not be imported.')
+        _colab_drive.mount('/content/drive')
+        if not _is_google_drive_mounted():
+            raise RuntimeError(
+                'google.colab.drive.mount returned without an active /content/drive/MyDrive mount.'
+            )
+    return True
 
 
 if __name__ == '__main__' and _running_in_notebook():
-    _REPO = _setup_colab_environment()
-    CELLS = ['A', 'B', 'C', 'D']
-    FOLDS = list(range(6))
-    SEEDS = [0, 1, 2]
-    ARCH_TIER = 'primary_dual_branch'  # or 'fallback_global_resnet50'
-    OUTPUT_DIR = None
-    SMOKE = True
+    _DRIVE_MOUNTED = mount_google_drive_if_needed(MODE, MOUNT_DRIVE_FOR_SMOKE)
+else:
+    _DRIVE_MOUNTED = _is_google_drive_mounted() if IN_COLAB else False
+
+
+def _pick_path_override(explicit_val: Optional[Any], env_names: Tuple[str, ...], default_val: Optional[Path]) -> Optional[Path]:
+    if explicit_val is not None:
+        return Path(explicit_val).expanduser().resolve()
+    for _name in env_names:
+        _v = os.environ.get(_name)
+        if _v:
+            return Path(_v).expanduser().resolve()
+    return default_val.expanduser().resolve() if default_val is not None else None
+
+
+def resolve_notebook_runtime_paths(nb_slug: str, mode: str = MODE, run_tag: Optional[str] = RUN_TAG) -> Dict[str, Any]:
+    """Notebook 00-compatible path resolution with strict override > DR_* env > Colab/local precedence."""
+    default_thesis_root = (
+        Path('/content/drive/MyDrive/dr_thesis') if IN_COLAB else Path.cwd()
+    )
+    thesis_root = _pick_path_override(THESIS_ROOT_OVERRIDE, ('DR_ROOT', 'DR_THESIS_ROOT'), default_thesis_root)
+    assert thesis_root is not None
+
+    inputs_dir = _pick_path_override(INPUTS_OVERRIDE, ('DR_INPUTS',), thesis_root / 'inputs')
+    outputs_dir = _pick_path_override(OUTPUTS_OVERRIDE, ('DR_OUTPUTS',), thesis_root / 'outputs')
+    default_work = Path('/content/dr_thesis_work') if IN_COLAB else (thesis_root / 'work')
+    work_dir = _pick_path_override(WORK_OVERRIDE, ('DR_WORK',), default_work)
+    assert inputs_dir is not None and outputs_dir is not None and work_dir is not None
+
+    if IN_COLAB and (_is_under_drive_root(outputs_dir) or _is_under_drive_root(inputs_dir)):
+        if mode != 'smoke' or MOUNT_DRIVE_FOR_SMOKE:
+            mount_google_drive_if_needed(mode, MOUNT_DRIVE_FOR_SMOKE)
+
+    local_root = work_dir / 'mlwa'
+    archive_workspace = work_dir / 'archives'
+
+    image_zip_cand = inputs_dir / 'native_cropped.zip'
+    image_dir_cand = inputs_dir / 'native_cropped'
+    default_image_src = (
+        image_zip_cand if image_zip_cand.is_file()
+        else (image_dir_cand if image_dir_cand.is_dir() else image_zip_cand)
+    )
+    image_source = _pick_path_override(IMAGE_SOURCE_OVERRIDE, ('DR_IMAGES', 'DR_IMAGE_SOURCE'), default_image_src)
+
+    ckpt_zip_cand = inputs_dir / 'checkpoints.zip'
+    ckpt_dir_cand = inputs_dir / 'checkpoints'
+    default_ckpt_src = (
+        ckpt_zip_cand if ckpt_zip_cand.is_file()
+        else (ckpt_dir_cand if ckpt_dir_cand.is_dir() else ckpt_zip_cand)
+    )
+    checkpoint_source = _pick_path_override(CHECKPOINT_SOURCE_OVERRIDE, ('DR_CHECKPOINTS', 'DR_CHECKPOINT_SOURCE'), default_ckpt_src)
+
+    fold_dir_cand = inputs_dir / 'lodo_folds'
+    fold_zip_cand = inputs_dir / 'lodo_folds.zip'
+    default_fold_src = (
+        fold_dir_cand if fold_dir_cand.is_dir()
+        else (fold_zip_cand if fold_zip_cand.is_file() else fold_dir_cand)
+    )
+    fold_source = _pick_path_override(FOLD_SOURCE_OVERRIDE, ('DR_FOLDS', 'DR_FOLD_SOURCE'), default_fold_src)
+
+    reference_path = _pick_path_override(
+        REFERENCE_PATH_OVERRIDE,
+        ('DR_REFERENCE',),
+        inputs_dir / 'reference' / 'lodo_summary_with_calibrated_screening.json',
+    )
+    patient_map = _pick_path_override(PATIENT_MAP_OVERRIDE, ('DR_PATIENT_MAP',), None)
+
+    p0_run_id = os.environ.get('DR_P0_ID', 'p0_thesis_fp32')
+    p0_run = _pick_path_override(P0_RUN_OVERRIDE, ('DR_P0_RUN',), outputs_dir / 'mlwa' / p0_run_id)
+
+    pooled_ckpt_root = _pick_path_override(POOLED_CHECKPOINTS_OVERRIDE, ('DR_POOLED_CHECKPOINTS',), inputs_dir / 'checkpoints_head_ablation')
+    pooled_meta_root = _pick_path_override(POOLED_METADATA_OVERRIDE, ('DR_POOLED_METADATA',), inputs_dir / 'hybrid')
+
+    journal_root = _pick_path_override(JOURNAL_ROOT_OVERRIDE, ('DR_JOURNAL_OUTPUTS',), outputs_dir / 'mlwa_journal')
+    assert journal_root is not None
+
+    plan_path = _pick_path_override(PLAN_PATH_OVERRIDE, ('DR_PLAN_PATH',), thesis_root / 'docs' / 'mlwa' / 'analysis_plan.md')
+    assert plan_path is not None
+    plan_lock_path = _pick_path_override(PLAN_LOCK_PATH_OVERRIDE, ('DR_PLAN_LOCK_PATH',), plan_path.with_name('analysis_plan.lock.json'))
+
+    image_root_ovr = _pick_path_override(IMAGE_ROOT_OVERRIDE, ('DR_IMAGE_ROOT_OVERRIDE',), None)
+    manifest_root_ovr = _pick_path_override(MANIFEST_ROOT_OVERRIDE, ('DR_MANIFEST_ROOT_OVERRIDE',), None)
+
+    production_dir = (journal_root / nb_slug).resolve()
+
+    # Mode-isolated output directory (smoke/benchmarks NEVER overlap historical or production directories)
+    if OUTPUT_DIR is not None:
+        mode_out = Path(OUTPUT_DIR).expanduser().resolve()
+    elif mode == 'smoke':
+        sub = f'smoke_{run_tag}' if run_tag else 'smoke'
+        mode_out = (outputs_dir / 'mlwa_journal_TEST_ONLY' / nb_slug / sub).resolve()
+    elif mode == 'resource_benchmark':
+        sub = f'benchmark_{run_tag}' if run_tag else 'benchmark'
+        mode_out = (outputs_dir / 'mlwa_journal_benchmarks' / nb_slug / sub).resolve()
+    elif mode == 'preflight':
+        sub = f'preflight_{run_tag}' if run_tag else 'preflight'
+        mode_out = (journal_root / nb_slug / sub).resolve()
+    elif mode == 'list_jobs':
+        sub = f'list_jobs_{run_tag}' if run_tag else 'list_jobs'
+        mode_out = (journal_root / nb_slug / sub).resolve()
+    else:
+        mode_out = production_dir
+
+    _validate_diagnostic_output_isolation(mode, mode_out, outputs_dir, journal_root, p0_run, production_dir)
+    _assert_drive_mounted_for_path(mode_out)
+
+    return {
+        'notebook_slug': nb_slug,
+        'mode': mode,
+        'smoke': mode == 'smoke',
+        'mount_drive_for_smoke': bool(MOUNT_DRIVE_FOR_SMOKE),
+        'run_tag': run_tag,
+        'in_colab': IN_COLAB,
+        'drive_mounted': _is_google_drive_mounted() if IN_COLAB else False,
+        'thesis_root': str(thesis_root),
+        'inputs': str(inputs_dir),
+        'outputs': str(outputs_dir),
+        'work': str(work_dir),
+        'local_root': str(local_root),
+        'archive_workspace': str(archive_workspace),
+        'image_source': str(image_source) if image_source else None,
+        'checkpoint_source': str(checkpoint_source) if checkpoint_source else None,
+        'fold_source': str(fold_source) if fold_source else None,
+        'reference_path': str(reference_path) if reference_path else None,
+        'patient_map': str(patient_map) if patient_map else None,
+        'p0_run_id': p0_run_id,
+        'p0_run': str(p0_run) if p0_run else None,
+        'pooled_head_checkpoint_root': str(pooled_ckpt_root) if pooled_ckpt_root else None,
+        'pooled_metadata_root': str(pooled_meta_root) if pooled_meta_root else None,
+        'journal_root': str(journal_root),
+        'production_dir': str(production_dir),
+        'mode_output_dir': str(mode_out),
+        'plan_path': str(plan_path),
+        'plan_lock_path': str(plan_lock_path) if plan_lock_path else None,
+        'image_root_override': str(image_root_ovr) if image_root_ovr else None,
+        'manifest_root_override': str(manifest_root_ovr) if manifest_root_ovr else None,
+        'device': DEVICE,
+    }
+
+
+def _atomic_write_json_nb(path: Path, payload: Dict[str, Any]) -> None:
+    p = Path(path)
+    _assert_drive_mounted_for_path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f'{p.name}.{uuid4().hex[:8]}.tmp')
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str) + '\n', encoding='utf-8')
+    os.replace(tmp, p)
+
+
+def _get_system_ram_mb() -> Dict[str, Optional[float]]:
+    """Query total and currently used physical system RAM across Linux and Windows."""
+    total_mb: Optional[float] = None
+    used_mb: Optional[float] = None
+    avail_mb: Optional[float] = None
+    try:
+        meminfo = Path('/proc/meminfo')
+        if meminfo.is_file():
+            vals: Dict[str, float] = {}
+            for line in meminfo.read_text(encoding='utf-8', errors='ignore').splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(':'):
+                    vals[parts[0][:-1]] = float(int(parts[1]) / 1024.0)
+            total_mb = vals.get('MemTotal')
+            avail_mb = vals.get('MemAvailable')
+            if total_mb is not None and avail_mb is not None:
+                used_mb = float(max(0.0, total_mb - avail_mb))
+        elif os.name == 'nt':
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ('dwLength', ctypes.c_ulong),
+                    ('dwMemoryLoad', ctypes.c_ulong),
+                    ('ullTotalPhys', ctypes.c_ulonglong),
+                    ('ullAvailPhys', ctypes.c_ulonglong),
+                    ('ullTotalPageFile', ctypes.c_ulonglong),
+                    ('ullAvailPageFile', ctypes.c_ulonglong),
+                    ('ullTotalVirtual', ctypes.c_ulonglong),
+                    ('ullAvailVirtual', ctypes.c_ulonglong),
+                    ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+                ]
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(st)
+            k32 = ctypes.windll.kernel32
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+            k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+            if k32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                total_mb = float(st.ullTotalPhys / (1024.0 ** 2))
+                avail_mb = float(st.ullAvailPhys / (1024.0 ** 2))
+                used_mb = float(max(0.0, total_mb - avail_mb))
+    except Exception:
+        pass
+    return {
+        'total_system_ram_mb': total_mb,
+        'system_ram_available_mb': avail_mb,
+        'system_ram_used_mb': used_mb,
+    }
+
+
+def _read_proc_rss_mb(pid: int) -> Optional[float]:
+    st = Path(f'/proc/{int(pid)}/status')
+    if not st.is_file():
+        return None
+    try:
+        for line in st.read_text(encoding='utf-8', errors='ignore').splitlines():
+            if line.startswith('VmRSS:'):
+                return float(int(line.split()[1]) / 1024.0)
+    except Exception:
+        return None
+    return None
+
+
+def _get_process_tree_pids(root_pid: int) -> List[int]:
+    """Enumerate main PID plus descendant worker PIDs on Linux /proc."""
+    seen: List[int] = [int(root_pid)]
+    visited = {int(root_pid)}
+    queue: List[int] = [int(root_pid)]
+    for _ in range(64):
+        if not queue:
+            break
+        cur = queue.pop(0)
+        task_dir = Path(f'/proc/{cur}/task')
+        if not task_dir.is_dir():
+            continue
+        try:
+            for ch_file in task_dir.glob('*/children'):
+                for tok in ch_file.read_text(encoding='utf-8', errors='ignore').split():
+                    cpid = int(tok)
+                    if cpid not in visited:
+                        visited.add(cpid)
+                        seen.append(cpid)
+                        queue.append(cpid)
+        except Exception:
+            continue
+    return seen
+
+
+def _get_process_ram_mb() -> Dict[str, Any]:
+    """Cross-platform main RSS, lifetime HWM, process-tree RSS (including DataLoader workers), and system RAM."""
+    rss_mb: Optional[float] = None
+    lifetime_hwm_mb: Optional[float] = None
+    tree_rss_mb: Optional[float] = None
+    worker_count: int = 0
+    tree_tracked: bool = False
+    try:
+        proc_status = Path('/proc/self/status')
+        if proc_status.is_file():
+            for line in proc_status.read_text(encoding='utf-8', errors='ignore').splitlines():
+                if line.startswith('VmRSS:'):
+                    rss_mb = float(int(line.split()[1]) / 1024.0)
+                elif line.startswith('VmHWM:'):
+                    lifetime_hwm_mb = float(int(line.split()[1]) / 1024.0)
+            pids = _get_process_tree_pids(os.getpid())
+            rss_vals = [v for v in (_read_proc_rss_mb(pid) for pid in pids) if v is not None]
+            if rss_vals:
+                tree_rss_mb = float(sum(rss_vals))
+                worker_count = max(0, len(rss_vals) - 1)
+                tree_tracked = True
+        elif os.name == 'nt':
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ('cb', ctypes.c_ulong),
+                    ('PageFaultCount', ctypes.c_ulong),
+                    ('PeakWorkingSetSize', ctypes.c_size_t),
+                    ('WorkingSetSize', ctypes.c_size_t),
+                    ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                    ('PagefileUsage', ctypes.c_size_t),
+                    ('PeakPagefileUsage', ctypes.c_size_t),
+                ]
+            counters = _PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(counters)
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            hproc = k32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(counters), counters.cb):
+                rss_mb = float(counters.WorkingSetSize / (1024.0 ** 2))
+                lifetime_hwm_mb = float(counters.PeakWorkingSetSize / (1024.0 ** 2))
+                tree_rss_mb = rss_mb
+    except Exception:
+        pass
+    sys_ram = _get_system_ram_mb()
+    return {
+        'main_rss_mb': rss_mb,
+        'process_tree_rss_mb': tree_rss_mb if tree_rss_mb is not None else rss_mb,
+        'process_tree_tracked': tree_tracked,
+        'worker_process_count': int(worker_count),
+        'process_lifetime_hwm_mb': lifetime_hwm_mb,
+        'ram_rss_mb': rss_mb,
+        'ram_peak_mb': lifetime_hwm_mb,
+        **sys_ram,
+    }
+
+
+def write_nb_provenance_bundle(
+    output_dir: Path,
+    runtime_cfg: Dict[str, Any],
+    resolved_assets: Optional[Dict[str, Any]],
+    result_payload: Optional[Dict[str, Any]],
+    status_str: str,
+    error_repr: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persist runtime_config.json, resolved_assets.json, notebook_provenance.json, environment_freeze.txt, execution_status.json."""
+    out = Path(output_dir).resolve()
+    _assert_drive_mounted_for_path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json_nb(out / 'runtime_config.json', runtime_cfg)
+    _atomic_write_json_nb(out / 'resolved_assets.json', resolved_assets or {'status': 'NOT_RESOLVED_IN_THIS_MODE'})
+
+    freeze_path = out / 'environment_freeze.txt'
+    if not freeze_path.is_file():
+        try:
+            freeze_txt = subprocess.check_output([sys.executable, '-m', 'pip', 'freeze'], text=True, timeout=60)
+        except Exception as exc:
+            freeze_txt = f'# pip freeze unavailable: {exc}\n'
+        freeze_path.write_text(freeze_txt, encoding='utf-8')
+
+    nb_prov = {
+        'notebook_slug': runtime_cfg.get('notebook_slug'),
+        'notebook_code_sha256': globals().get('NOTEBOOK_CODE_SHA256'),
+        'mode': runtime_cfg.get('mode'),
+        'plan_path': runtime_cfg.get('plan_path'),
+        'plan_lock_path': runtime_cfg.get('plan_lock_path'),
+        'versions': _RUNTIME_ENV_VERSIONS,
+        'recorded_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    _atomic_write_json_nb(out / 'notebook_provenance.json', nb_prov)
+
+    artifacts = sorted(str(p.relative_to(out).as_posix()) for p in out.rglob('*') if p.is_file())
+    exec_status = {
+        'status': status_str,
+        'mode': runtime_cfg.get('mode'),
+        'output_dir': str(out),
+        'recorded_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'error': error_repr,
+        'result_summary': result_payload,
+        'artifact_count': len(artifacts),
+        'artifacts_sample': artifacts[:60],
+    }
+    _atomic_write_json_nb(out / 'execution_status.json', exec_status)
+    return exec_status
+
+
+RUNTIME_CONFIG: Dict[str, Any] = resolve_notebook_runtime_paths('e2_factorial', mode=MODE, run_tag=RUN_TAG)
+print('Resolved RUNTIME_CONFIG:', json.dumps(RUNTIME_CONFIG, indent=2))
 
 # %% [markdown]
-# ## Embedded Standalone Implementation (30 self-contained modules)
+# ## Embedded Standalone Project Modules
 
 # %% [markdown]
-# ### Module `experiments.mlwa.constants`
+# ### Embedded `experiments.mlwa.constants`
 
 # %%
 """Canonical constants, status codes, and portable environment resolution for MLWA journal experiments."""
 
-
-import os
-import sys
-from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
 
 COHORT_ORDER: Tuple[str, ...] = ("aptos", "idrid", "messidor2", "ddr", "eyepacs", "deepdrid")
 CANONICAL_FOLD_TO_COHORT: Dict[int, str] = {i: c for i, c in enumerate(COHORT_ORDER)}
@@ -239,7 +849,7 @@ def resolve_runtime_paths(
     # Asset defaults compatible with Notebook 00 (supporting both ZIP archives and directories)
     img_zip_cand = inputs / "native_cropped.zip"
     img_dir_cand = inputs / "native_cropped"
-    default_images = img_zip_cand if (img_zip_cand.is_file() or colab or not img_dir_cand.is_dir()) else img_dir_cand
+    default_images = img_zip_cand if img_zip_cand.is_file() else (img_dir_cand if img_dir_cand.is_dir() else img_zip_cand)
     images = _pick_env_or_override(
         ovr.get("images") if ovr.get("images") is not None else ovr.get("image_source"),
         ("DR_IMAGES", "DR_IMAGE_SOURCE"),
@@ -259,7 +869,7 @@ def resolve_runtime_paths(
 
     ckpt_zip_cand = inputs / "checkpoints.zip"
     ckpt_dir_cand = inputs / "checkpoints"
-    default_ckpts = ckpt_zip_cand if (ckpt_zip_cand.is_file() or colab or not ckpt_dir_cand.is_dir()) else ckpt_dir_cand
+    default_ckpts = ckpt_zip_cand if ckpt_zip_cand.is_file() else (ckpt_dir_cand if ckpt_dir_cand.is_dir() else ckpt_zip_cand)
     checkpoints = _pick_env_or_override(
         ovr.get("checkpoints") if ovr.get("checkpoints") is not None else ovr.get("checkpoint_source"),
         ("DR_CHECKPOINTS", "DR_CHECKPOINT_SOURCE"),
@@ -344,17 +954,10 @@ def resolve_runtime_paths(
     }
 
 # %% [markdown]
-# ### Module `experiments.mlwa.config`
+# ### Embedded `experiments.mlwa.config`
 
 # %%
 """Validated configuration dataclasses and deterministic hashing for MLWA journal runs."""
-
-
-import hashlib
-import json
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
 
 
 VALID_HEAD_TYPES = ("softmax", "clm", "coral", "corn")
@@ -439,16 +1042,23 @@ class ObjectiveSpec:
     logit_adj_tau_train: float = 1.0
     galdran_lambda: float = 1.0
     galdran_power: int = 2
+    galdran_normalize_cost: bool = False
     allow_combined_rebalancing: bool = False
 
     def validate(self, model: ModelSpec, sampling_policy: str) -> None:
         if self.objective_id == "exp_mse":
             raise NotImplementedError(
-                "NEEDS_METHOD_SPEC: verify exact Stelter et al. (NLDL 2026) exp_MSE formula "
-                "from primary PMLR publication before enabling."
+                "BLOCKED_BY_REFERENCE (NEEDS_METHOD_SPEC): Stelter et al. (NLDL 2026, PMLR Vol. 307, "
+                "pp. 388-414; Trustworthy-AI-UU-NKI/Ordinal-DR-Grading: utils/losses.py) exp_MSE "
+                "exact equation and source code are not verified offline. Do not invent from name."
             )
         if self.objective_id not in VALID_OBJECTIVES:
             raise ValueError(f"Unsupported objective_id '{self.objective_id}'.")
+
+        if isinstance(self.galdran_power, bool) or self.galdran_power not in (1, 2):
+            raise ValueError(f"galdran_power must be 1 or 2, got {self.galdran_power!r}.")
+        if self.galdran_lambda < 0.0:
+            raise ValueError(f"galdran_lambda must be >= 0.0, got {self.galdran_lambda}.")
 
         is_softmax_obj = self.objective_id in (
             "softmax_ce",
@@ -640,1693 +1250,10 @@ def build_factorial_cell_spec(cell: str, pretrained: bool = True) -> Tuple[str, 
     raise ValueError(f"Unknown E2 cell '{cell}'. Expected A, B, C, or D.")
 
 # %% [markdown]
-# ### Module `models.fusion`
-
-# %%
-"""Multi-scale dual-branch feature fusion module.
-
-Combines high-level global context representations (e.g., from ResNet-50)
-with fine-grained local lesion features (e.g., from EfficientNet-B0 MIL)
-using a robust projection MLP with LayerNorm to prevent batch-size-1 instability.
-"""
-
-from typing import Optional
-
-import torch
-import torch.nn as nn
-
-
-class DualBranchFusion(nn.Module):
-    """Fuses global context and local lesion bag representations into a shared latent space.
-
-    Architecture:
-        [f_global, f_local] -> Linear(in_dim, fusion_dim) -> LayerNorm -> Mish
-        -> Dropout(p) -> Linear(fusion_dim, fusion_dim) -> LayerNorm
-
-    LayerNorm is used instead of BatchNorm to ensure numerical stability even
-    when the batch size is 1 (e.g. at the end of a dataset or during inference).
-    """
-
-    def __init__(
-        self,
-        global_dim: int = 4096,
-        local_dim: int = 2560,
-        fusion_dim: int = 512,
-        use_local_branch: bool = True,
-        dropout_rate: float = 0.3,
-    ) -> None:
-        super().__init__()
-        self.global_dim = global_dim
-        self.local_dim = local_dim
-        self.fusion_dim = fusion_dim
-        self.use_local_branch = use_local_branch
-
-        combined_dim = global_dim + local_dim if use_local_branch else global_dim
-
-        self.projection = nn.Sequential(
-            nn.Linear(combined_dim, fusion_dim),
-            nn.LayerNorm(fusion_dim),
-            nn.Mish(inplace=True),
-            nn.Dropout(p=dropout_rate),
-            nn.Linear(fusion_dim, fusion_dim),
-            nn.LayerNorm(fusion_dim),
-        )
-
-    def forward(
-        self,
-        f_global: torch.Tensor,
-        f_local: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Projects and fuses features from global and local branches.
-
-        Args:
-            f_global: Tensor of shape (B, global_dim).
-            f_local: Optional tensor of shape (B, local_dim). Required if
-                use_local_branch is True.
-
-        Returns:
-            Latent representation tensor of shape (B, fusion_dim).
-        """
-        if self.use_local_branch and f_local is not None:
-            f_fused = torch.cat([f_global, f_local], dim=1)
-        else:
-            f_fused = f_global
-
-        return self.projection(f_fused)
-
-# %% [markdown]
-# ### Module `losses.qwk`
-
-# %%
-"""Differentiable approximation of Quadratic Weighted Kappa (QWK) Loss.
-
-Computes continuous soft confusion matrices to directly optimize clinical
-ordinal agreement:
-    QWK = 1 - (sum(W * O) / sum(W * E))
-    Loss = sum(W * O) / (sum(W * E) + eps)
-"""
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-class ContinuousQWKLoss(nn.Module):
-    """Differentiable approximation of Quadratic Weighted Kappa (QWK) Loss.
-
-    Minimizing (sum(W * O) / sum(W * E)) directly maximizes Cohen's quadratic
-    weighted kappa agreement between soft predicted distributions and targets.
-    """
-
-    def __init__(self, num_classes: int = 5, eps: float = 1e-7) -> None:
-        super().__init__()
-        self.num_classes = num_classes
-        self.eps = eps
-
-        # Quadratic penalty matrix: W_ij = (i - j)^2 / (C - 1)^2
-        w = torch.zeros((num_classes, num_classes), dtype=torch.float32)
-        for i in range(num_classes):
-            for j in range(num_classes):
-                w[i, j] = ((i - j) ** 2) / ((num_classes - 1) ** 2)
-
-        self.register_buffer("W", w)
-
-    def forward(
-        self,
-        pred_probs: torch.Tensor,
-        targets: torch.Tensor,
-    ) -> torch.Tensor:
-        """Forward computation of differentiable QWK loss.
-
-        Args:
-            pred_probs: Continuous class probabilities (B, num_classes).
-            targets: Integer class indices (B,) or one-hot distributions (B, num_classes).
-
-        Returns:
-            Scalar differentiable loss tensor.
-        """
-        device = pred_probs.device
-        n = pred_probs.size(0)
-        if n == 0:
-            return torch.tensor(0.0, device=device, requires_grad=True)
-
-        if targets.ndim == 1:
-            y_one_hot = F.one_hot(targets, num_classes=self.num_classes).float()
-        else:
-            y_one_hot = targets.float()
-
-        # Normalize predicted probabilities to simplex
-        pred_probs = pred_probs / (pred_probs.sum(dim=1, keepdim=True) + self.eps)
-
-        # Soft observed confusion matrix: O = (P^T * Y) / N
-        observed = torch.matmul(pred_probs.t(), y_one_hot) / (n + self.eps)
-
-        # Expected confusion matrix under chance: E = hist_pred^T * hist_true
-        hist_pred = pred_probs.sum(dim=0, keepdim=True) / (n + self.eps)
-        hist_true = y_one_hot.sum(dim=0, keepdim=True) / (n + self.eps)
-        expected = torch.matmul(hist_pred.t(), hist_true)
-
-        penalty = self.W.to(device)
-        num = torch.sum(penalty * observed)
-        den = torch.sum(penalty * expected) + self.eps
-
-        return num / den
-
-# %% [markdown]
-# ### Module `models.heads.clm`
-
-# %%
-"""Cumulative Link Model (CLM) ordinal head with complementary log-log link.
-
-Mathematical Formulation:
-    - Latent Severity Score: s(x) = W^T x
-    - Strictly Monotonic Cutpoints: theta_1 < theta_2 < theta_3 < theta_4 parameterized
-      via softplus increments: theta_k = theta_{k-1} + softplus(alpha_k) + 1e-4
-    - Complementary Log-Log (clog-log) link: F(z) = 1 - exp(-exp(z))
-    - Cumulative Probability: P(Y <= k) = 1 - exp(-exp(theta_k - s(x)))
-    - Rank Probability: P(Y > k) = 1 - P(Y <= k)
-    - Interval Probability: P(Y = k) = P(Y <= k) - P(Y <= k-1)
-    - Loss: Negative Log-Likelihood (NLL) + lambda * Continuous_QWK_Loss
-"""
-
-from typing import Dict, Optional
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-class CumulativeLinkModelQWKHead(nn.Module):
-    """Cumulative Link Model (CLM) head with softplus cutpoints and clog-log link.
-    
-    Guarantees strict numerical stability under bfloat16/float16 mixed precision by executing
-    monotonic cutpoints, clog-log link calculations, and NLL losses in full FP32.
-    """
-
-    def __init__(
-        self,
-        in_features: int = 512,
-        num_classes: int = 5,
-        qwk_weight: float = 0.4,
-    ) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.num_cutpoints = num_classes - 1
-        self.target_qwk_weight = qwk_weight
-        self.current_qwk_weight = qwk_weight
-
-        self.score_fc = nn.Linear(in_features, 1, bias=False)
-        nn.init.zeros_(self.score_fc.weight)
-
-        self.first_cutpoint = nn.Parameter(torch.tensor(-1.5))
-        self.cutpoint_increments = nn.Parameter(torch.ones(self.num_cutpoints - 1) * -0.5)
-
-        self.qwk_loss = ContinuousQWKLoss(num_classes=num_classes)
-
-    def set_qwk_weight(self, weight: float) -> None:
-        """Dynamically updates the lambda weight for continuous QWK loss during warmup."""
-        self.current_qwk_weight = float(weight)
-
-    def _get_monotonic_cutpoints(self) -> torch.Tensor:
-        """Constructs strictly monotonic cutpoints using softplus increments."""
-        increments = F.softplus(self.cutpoint_increments) + 1e-4
-        cutpoints = [self.first_cutpoint]
-        for i in range(len(increments)):
-            cutpoints.append(cutpoints[-1] + increments[i])
-        return torch.stack(cutpoints)
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Forward pass computing severity scores, cumulative probabilities, and predictions."""
-        device_type = "cuda" if x.is_cuda else "cpu"
-        with torch.amp.autocast(device_type, enabled=False):
-            x_f32 = x.float()
-            b = x_f32.size(0)
-            severity_score = self.score_fc(x_f32).squeeze(1)  # (B,)
-            cutpoints = self._get_monotonic_cutpoints()       # (4,)
-
-            z = cutpoints.unsqueeze(0) - severity_score.unsqueeze(1)  # (B, 4)
-            z_safe = torch.clamp(z, min=-15.0, max=15.0)
-
-            # S(z) = exp(-exp(z)), P(Y <= k) = 1 - S(z)
-            surv = torch.exp(-torch.exp(z_safe))
-            cum_probs = 1.0 - surv
-            rank_probs = surv
-
-            probs = torch.zeros(b, self.num_classes, device=x.device, dtype=torch.float32)
-            probs[:, 0] = cum_probs[:, 0]
-            for k in range(1, self.num_cutpoints):
-                probs[:, k] = F.relu(cum_probs[:, k] - cum_probs[:, k - 1])
-            probs[:, -1] = F.relu(1.0 - cum_probs[:, -1])
-
-            probs_sum = probs.sum(dim=1, keepdim=True)
-            probs = torch.where(probs_sum > 0, probs / probs_sum, torch.full_like(probs, 1.0 / self.num_classes))
-
-            class_indices = torch.arange(self.num_classes, device=x.device, dtype=torch.float32)
-            expected_grade = torch.sum(probs * class_indices, dim=1)
-            preds = torch.round(expected_grade).clamp(0, self.num_classes - 1).long()
-
-        return {
-            "severity_score": severity_score,
-            "latent_score": severity_score,
-            "cutpoints": cutpoints,
-            "thetas": cutpoints,
-            "cum_probs": cum_probs,
-            "rank_probs": rank_probs,
-            "probs": probs,
-            "expected_grade": expected_grade,
-            "preds": preds,
-        }
-
-    def loss_fn(
-        self,
-        outputs: Dict[str, torch.Tensor],
-        targets: torch.Tensor,
-        class_weights: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Computes hybrid loss: NLL + lambda * Continuous_QWK."""
-        probs = outputs["probs"].float()
-        b = targets.size(0)
-        eps = 1e-12
-
-        target_probs = probs[torch.arange(b, device=targets.device), targets]
-        nll_loss = -torch.log(torch.clamp(target_probs, min=eps))
-
-        if class_weights is not None:
-            weights_per_sample = class_weights[targets].float()
-            nll_loss = (nll_loss * weights_per_sample).mean()
-        else:
-            nll_loss = nll_loss.mean()
-
-        qwk = self.qwk_loss(probs, targets)
-        return nll_loss + self.current_qwk_weight * qwk
-
-# %% [markdown]
-# ### Module `losses.ordinal`
-
-# %%
-"""Ordinal classification and ranking loss functions.
-
-Includes:
-- CORAL loss: Multi-task binary cross-entropy across rank indicators.
-- CORN loss: Conditional subset binary cross-entropy across forward transitions.
-- Ordinal NLL loss: Negative log-likelihood over reconstructed categorical probabilities.
-"""
-
-from typing import Optional
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-def coral_loss(
-    rank_logits: torch.Tensor,
-    targets: torch.Tensor,
-    num_thresholds: int = 4,
-) -> torch.Tensor:
-    """Computes binary cross-entropy loss for Consistent Rank Logits (CORAL).
-
-    Args:
-        rank_logits: Tensor of shape (B, num_thresholds).
-        targets: Integer target tensor of shape (B,).
-        num_thresholds: Number of binary cutpoints (num_classes - 1).
-
-    Returns:
-        Scalar binary cross-entropy loss.
-    """
-    batch_size = targets.size(0)
-    device = targets.device
-
-    binary_targets = torch.zeros(batch_size, num_thresholds, device=device)
-    for k in range(num_thresholds):
-        binary_targets[:, k] = (targets > k).float()
-
-    return F.binary_cross_entropy_with_logits(rank_logits, binary_targets, reduction="mean")
-
-
-def corn_loss(
-    cond_logits: torch.Tensor,
-    targets: torch.Tensor,
-    num_thresholds: int = 4,
-) -> torch.Tensor:
-    """Computes conditional binary cross-entropy loss for CORN.
-
-    Each sub-task k only considers samples where target >= k.
-
-    Args:
-        cond_logits: Tensor of shape (B, num_thresholds).
-        targets: Integer target tensor of shape (B,).
-        num_thresholds: Number of conditional tasks (num_classes - 1).
-
-    Returns:
-        Scalar conditional binary cross-entropy loss.
-    """
-    loss = torch.tensor(0.0, device=targets.device)
-    valid_tasks = 0
-
-    for k in range(num_thresholds):
-        mask = targets >= k
-        if mask.sum() > 0:
-            subset_logits = cond_logits[mask, k]
-            subset_targets = (targets[mask] > k).float()
-            task_loss = F.binary_cross_entropy_with_logits(subset_logits, subset_targets)
-            loss = loss + task_loss
-            valid_tasks += 1
-
-    return loss / max(1, valid_tasks)
-
-
-def ordinal_nll_loss(
-    probs: torch.Tensor,
-    targets: torch.Tensor,
-    class_weights: Optional[torch.Tensor] = None,
-    eps: float = 1e-7,
-) -> torch.Tensor:
-    """Computes negative log-likelihood on ordinal categorical probabilities.
-
-    Args:
-        probs: Categorical probabilities (B, num_classes).
-        targets: Integer labels (B,).
-        class_weights: Optional per-class weight tensor (num_classes,).
-        eps: Minimum probability value for clamping to prevent log(0).
-
-    Returns:
-        Scalar NLL loss.
-    """
-    batch_size = targets.size(0)
-    target_probs = probs[torch.arange(batch_size, device=targets.device), targets]
-    nll = -torch.log(torch.clamp(target_probs, min=eps))
-
-    if class_weights is not None:
-        weights = class_weights[targets]
-        return (nll * weights).mean()
-    return nll.mean()
-
-
-class CORALLoss(nn.Module):
-    """Module wrapper for CORAL ordinal binary cross-entropy loss."""
-
-    def __init__(self, num_thresholds: int = 4) -> None:
-        super().__init__()
-        self.num_thresholds = num_thresholds
-
-    def forward(self, rank_logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        return coral_loss(rank_logits, targets, num_thresholds=self.num_thresholds)
-
-
-class CORNLoss(nn.Module):
-    """Module wrapper for CORN conditional binary cross-entropy loss."""
-
-    def __init__(self, num_thresholds: int = 4) -> None:
-        super().__init__()
-        self.num_thresholds = num_thresholds
-
-    def forward(self, cond_logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        return corn_loss(cond_logits, targets, num_thresholds=self.num_thresholds)
-
-
-class OrdinalNLLLoss(nn.Module):
-    """Module wrapper for ordinal negative log-likelihood loss."""
-
-    def __init__(self, class_weights: Optional[torch.Tensor] = None, eps: float = 1e-7) -> None:
-        super().__init__()
-        self.class_weights = class_weights
-        self.eps = eps
-
-    def forward(self, probs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        return ordinal_nll_loss(probs, targets, class_weights=self.class_weights, eps=self.eps)
-
-# %% [markdown]
-# ### Module `models.heads.coral`
-
-# %%
-"""Consistent Rank Logits (CORAL) head for ordinal regression.
-
-Reference:
-    Cao, Mirjalili, & Raschka (2020). Rank consistent ordinal regression for neural networks.
-    Pattern Recognition Letters, 140, 325-331.
-"""
-
-from typing import Dict, Optional
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-class CORALHead(nn.Module):
-    """Consistent Rank Logits (CORAL) output head.
-
-    Features:
-        - Shared weight vector W across all binary threshold tasks (parallel hyperplanes).
-        - Independent learnable threshold biases b_1, b_2, ..., b_{K-1}.
-        - Cumulative probability formulation: P(y > k) = sigmoid(W^T x + b_k).
-        - Interval probabilities reconstructed via consecutive differences with ReLU.
-    """
-
-    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.num_thresholds = num_classes - 1
-
-        self.linear = nn.Linear(in_features, 1, bias=False)
-        self.biases = nn.Parameter(torch.zeros(self.num_thresholds))
-
-        # Guide monotonic training by initializing descending thresholds
-        with torch.no_grad():
-            self.biases.copy_(torch.linspace(2.0, -2.0, self.num_thresholds))
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Computes rank logits, cumulative threshold probabilities, and class predictions."""
-        base_logit = self.linear(x)  # (B, 1)
-        rank_logits = base_logit + self.biases  # (B, num_thresholds)
-        rank_probs = torch.sigmoid(rank_logits)  # P(y > k) in [0, 1]
-
-        # Discrete prediction: count exceeded 0.5 thresholds
-        preds = torch.sum(rank_probs > 0.5, dim=1).long()
-
-        # Reconstruct interval probabilities: P(y = k) = P(y > k-1) - P(y > k)
-        b = x.size(0)
-        probs = torch.zeros(b, self.num_classes, device=x.device)
-        probs[:, 0] = 1.0 - rank_probs[:, 0]
-        for k in range(1, self.num_thresholds):
-            probs[:, k] = F.relu(rank_probs[:, k - 1] - rank_probs[:, k])
-        probs[:, -1] = rank_probs[:, -1]
-        probs = probs / (probs.sum(dim=1, keepdim=True) + 1e-7)
-
-        return {
-            "rank_logits": rank_logits,
-            "rank_probs": rank_probs,
-            "probs": probs,
-            "preds": preds,
-        }
-
-    def loss_fn(
-        self,
-        outputs: Dict[str, torch.Tensor],
-        targets: torch.Tensor,
-        class_weights: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Computes multi-task binary cross-entropy loss across threshold indicators."""
-        return coral_loss(outputs["rank_logits"], targets, num_thresholds=self.num_thresholds)
-
-# %% [markdown]
-# ### Module `models.heads.corn`
-
-# %%
-"""Conditional Ordinal Regression Neural Network (CORN) head.
-
-Reference:
-    Shi, Cao, & Raschka (2021). Deep neural networks for rank-consistent ordinal
-    regression based on conditional probabilities. Pattern Recognition Letters, 152, 1-8.
-"""
-
-from typing import Dict, Optional
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-class CORNHead(nn.Module):
-    """Conditional Ordinal Regression Neural Network (CORN) output head.
-
-    Features:
-        - Models forward conditional transition probabilities: P(y > k | y >= k) = sigmoid(g(x)_k).
-        - Chain rule multiplication: P(y > k) = prod_{j=0}^k P(y > j | y >= j).
-        - Non-increasing cumulative probabilities guaranteed by cumulative product.
-    """
-
-    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.num_thresholds = num_classes - 1
-
-        self.fc = nn.Linear(in_features, self.num_thresholds)
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Computes conditional logits, cumulative probabilities, and discrete predictions."""
-        cond_logits = self.fc(x)  # (B, num_thresholds)
-        cond_probs = torch.sigmoid(cond_logits)  # P(y > k | y >= k)
-        cum_probs = torch.cumprod(cond_probs, dim=1)  # P(y > k)
-
-        preds = torch.sum(cum_probs > 0.5, dim=1).long()
-
-        b = x.size(0)
-        probs = torch.zeros(b, self.num_classes, device=x.device)
-        probs[:, 0] = 1.0 - cum_probs[:, 0]
-        for k in range(1, self.num_thresholds):
-            probs[:, k] = F.relu(cum_probs[:, k - 1] - cum_probs[:, k])
-        probs[:, -1] = cum_probs[:, -1]
-        probs = probs / (probs.sum(dim=1, keepdim=True) + 1e-7)
-
-        return {
-            "cond_logits": cond_logits,
-            "cond_probs": cond_probs,
-            "cum_probs": cum_probs,
-            "probs": probs,
-            "preds": preds,
-        }
-
-    def loss_fn(
-        self,
-        outputs: Dict[str, torch.Tensor],
-        targets: torch.Tensor,
-        class_weights: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Computes conditional binary cross-entropy loss."""
-        return corn_loss(outputs["cond_logits"], targets, num_thresholds=self.num_thresholds)
-
-# %% [markdown]
-# ### Module `models.heads.softmax`
-
-# %%
-"""Softmax classification heads for diabetic retinopathy grading.
-
-Includes:
-- SoftmaxCEHead: Baseline unconstrained categorical head with standard Cross-Entropy.
-- SoftmaxQWKHead: Multi-task categorical head with CE + continuous QWK loss and expected grade rounding.
-"""
-
-from typing import Dict, Optional
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-class SoftmaxCEHead(nn.Module):
-    """Standard Categorical Classification Baseline Head.
-
-    Architecture:
-        Linear(in_features, num_classes) -> Softmax
-    Loss:
-        Categorical Cross-Entropy (treats grades as independent nominal classes).
-    """
-
-    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.fc = nn.Linear(in_features, num_classes)
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Computes categorical logits, probabilities, and class predictions.
-
-        Args:
-            x: Latent representation tensor of shape (B, in_features).
-
-        Returns:
-            Dict containing 'logits', 'probs', and 'preds'.
-        """
-        logits = self.fc(x)
-        probs = F.softmax(logits, dim=1)
-        preds = torch.argmax(probs, dim=1)
-        return {
-            "logits": logits,
-            "probs": probs,
-            "preds": preds,
-        }
-
-    def loss_fn(
-        self,
-        outputs: Dict[str, torch.Tensor],
-        targets: torch.Tensor,
-        class_weights: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Computes categorical cross-entropy loss."""
-        return F.cross_entropy(outputs["logits"], targets, weight=class_weights)
-
-
-class SoftmaxQWKHead(nn.Module):
-    """Categorical Head with Hybrid Cross-Entropy and Continuous QWK Loss.
-
-    Inference computes the expected continuous severity:
-        E[y] = sum_{k=0}^{C-1} k * P(y = k)
-    and rounds to the nearest integer grade clamped to [0, C - 1].
-    """
-
-    def __init__(
-        self,
-        in_features: int = 512,
-        num_classes: int = 5,
-        qwk_weight: float = 1.0,
-    ) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.qwk_weight = qwk_weight
-
-        self.fc = nn.Linear(in_features, num_classes)
-        self.qwk_loss = ContinuousQWKLoss(num_classes=num_classes)
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Computes probabilities and expected continuous severity values."""
-        logits = self.fc(x)
-        probs = F.softmax(logits, dim=1)
-
-        class_indices = torch.arange(self.num_classes, device=x.device, dtype=torch.float32)
-        continuous_pred = torch.sum(probs * class_indices, dim=1)
-        preds = torch.round(continuous_pred).clamp(0, self.num_classes - 1).long()
-
-        return {
-            "logits": logits,
-            "probs": probs,
-            "preds": preds,
-            "continuous_preds": continuous_pred,
-        }
-
-    def loss_fn(
-        self,
-        outputs: Dict[str, torch.Tensor],
-        targets: torch.Tensor,
-        class_weights: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Computes composite multitask loss: CE + lambda * Continuous_QWK."""
-        ce_loss = F.cross_entropy(outputs["logits"], targets, weight=class_weights)
-        qwk = self.qwk_loss(outputs["probs"], targets)
-        return ce_loss + self.qwk_weight * qwk
-
-# %% [markdown]
-# ### Module `models.attention.cbam`
-
-# %%
-"""Convolutional Block Attention Module (CBAM) for feature refinement."""
-
-import torch
-import torch.nn as nn
-
-
-class ChannelAttention(nn.Module):
-    """Channel Attention Module for CBAM (Woo et al., 2018).
-
-    Exploits inter-channel relationships of features by combining spatial Average
-    Pooling and Max Pooling descriptors through a shared bottleneck MLP.
-    """
-
-    def __init__(self, in_channels: int, reduction_ratio: int = 16):
-        super().__init__()
-        self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        self.max_pool = nn.AdaptiveMaxPool2d(1)
-
-        hidden_dim = max(8, in_channels // reduction_ratio)
-        self.mlp = nn.Sequential(
-            nn.Conv2d(in_channels, hidden_dim, kernel_size=1, bias=False),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(hidden_dim, in_channels, kernel_size=1, bias=False),
-        )
-        self.sigmoid = nn.Sigmoid()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        avg_out = self.mlp(self.avg_pool(x))
-        max_out = self.mlp(self.max_pool(x))
-        out = avg_out + max_out
-        return self.sigmoid(out)  # [B, in_channels, 1, 1]
-
-
-class SpatialAttention(nn.Module):
-    """Spatial Attention Module for CBAM (Woo et al., 2018).
-
-    Captures spatial relationships by pooling across channels (avg & max),
-    followed by a large receptive field 7x7 convolution.
-    """
-
-    def __init__(self, kernel_size: int = 7):
-        super().__init__()
-        padding = (kernel_size - 1) // 2
-        self.conv = nn.Conv2d(2, 1, kernel_size=kernel_size, padding=padding, bias=False)
-        self.sigmoid = nn.Sigmoid()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        avg_out = torch.mean(x, dim=1, keepdim=True)
-        max_out, _ = torch.max(x, dim=1, keepdim=True)
-        combined = torch.cat([avg_out, max_out], dim=1)
-        out = self.conv(combined)
-        return self.sigmoid(out)  # [B, 1, H, W]
-
-
-class CBAM(nn.Module):
-    """Sequential Channel and Spatial Attention (CBAM)."""
-
-    def __init__(self, in_channels: int, reduction_ratio: int = 16, kernel_size: int = 7):
-        super().__init__()
-        self.channel_att = ChannelAttention(in_channels, reduction_ratio=reduction_ratio)
-        self.spatial_att = SpatialAttention(kernel_size=kernel_size)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x * self.channel_att(x)
-        x = x * self.spatial_att(x)
-        return x
-
-# %% [markdown]
-# ### Module `models.attention.non_local`
-
-# %%
-"""Non-Local Neural Networks block for long-range spatial relational reasoning."""
-
-import torch
-import torch.nn as nn
-
-
-class NonLocalBlock2D(nn.Module):
-    """Embedded Gaussian Non-local block (Wang et al., 2018).
-
-    Computes self-attention between all spatial positions in the feature map,
-    enabling comparison of lesion signals across distant quadrants.
-    The output projection is initialized to zeros so the block begins as an
-    identity mapping (residual connection), preventing initial fine-tuning instability.
-    """
-
-    def __init__(self, in_channels: int, reduction: int = 2):
-        super().__init__()
-        self.in_channels = in_channels
-        self.inter_channels = max(1, in_channels // reduction)
-
-        self.theta = nn.Conv2d(in_channels, self.inter_channels, kernel_size=1)
-        self.phi = nn.Conv2d(in_channels, self.inter_channels, kernel_size=1)
-        self.g = nn.Conv2d(in_channels, self.inter_channels, kernel_size=1)
-        self.out_conv = nn.Conv2d(self.inter_channels, in_channels, kernel_size=1)
-
-        # Zero-initialize the output projection
-        nn.init.zeros_(self.out_conv.weight)
-        nn.init.zeros_(self.out_conv.bias)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        B, C, H, W = x.shape
-        theta = self.theta(x).view(B, self.inter_channels, -1).permute(0, 2, 1)  # [B, HW, C']
-        phi = self.phi(x).view(B, self.inter_channels, -1)                     # [B, C', HW]
-        g = self.g(x).view(B, self.inter_channels, -1).permute(0, 2, 1)          # [B, HW, C']
-
-        attn = torch.softmax(torch.bmm(theta, phi) / (self.inter_channels ** 0.5), dim=-1)  # [B, HW, HW]
-        y = torch.bmm(attn, g)                                                  # [B, HW, C']
-        y = y.permute(0, 2, 1).contiguous().view(B, self.inter_channels, H, W)
-        y = self.out_conv(y)
-        return x + y  # Residual connection
-
-# %% [markdown]
-# ### Module `models.attention.quadrant_tokens`
-
-# %%
-"""Quadrant Token Aggregator for clinical retinal quadrant relational reasoning."""
-
-import torch
-import torch.nn as nn
-
-
-class QuadrantTokenAggregator(nn.Module):
-    """Explicit 4-quadrant relational aggregation matching the ICDR 4-2-1 convention.
-
-    Splits the final feature map into 4 spatial quadrants (top-left, top-right,
-    bottom-left, bottom-right). Each quadrant is pooled into a token with learned
-    quadrant positional embeddings, and a Transformer encoder layer allows cross-quadrant
-    relational comparison before aggregation.
-    """
-
-    def __init__(self, in_channels: int = 2048, num_heads: int = 4):
-        super().__init__()
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=in_channels,
-            nhead=num_heads,
-            dim_feedforward=in_channels * 2,
-            batch_first=True,
-            activation="gelu",
-        )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=1)
-
-        # Learned positional embedding for 4 quadrants
-        self.quadrant_pos_embed = nn.Parameter(torch.zeros(1, 4, in_channels))
-        nn.init.trunc_normal_(self.quadrant_pos_embed, std=0.02)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        B, C, H, W = x.shape
-        h_mid, w_mid = H // 2, W // 2
-        quadrants = [
-            x[:, :, :h_mid, :w_mid],   # Top-left
-            x[:, :, :h_mid, w_mid:],   # Top-right
-            x[:, :, h_mid:, :w_mid],   # Bottom-left
-            x[:, :, h_mid:, w_mid:],   # Bottom-right
-        ]
-        tokens = torch.stack([self.pool(q).flatten(1) for q in quadrants], dim=1)  # [B, 4, C]
-        tokens = tokens + self.quadrant_pos_embed
-        tokens = self.encoder(tokens)
-        quadrant_summary = tokens.mean(dim=1)  # [B, C]
-        return quadrant_summary
-
-# %% [markdown]
-# ### Module `models.streams.global_context`
-
-# %%
-"""Global Context stream for macroscopic retinal fundus feature representation."""
-
-from typing import Optional, Tuple
-import torch
-import torch.nn as nn
-from torchvision import models
-
-
-class GlobalBranch(nn.Module):
-    """Global Context Branch for whole-fundus feature extraction.
-
-    Architecture:
-      - Input: Whole-fundus image tensor [Batch, 3, 512, 512]
-      - Backbone: Pre-trained ResNet-50 (conv1 -> layer4)
-      - Attention: NonLocalBlock2D -> CBAM on layer4 feature maps (2048 channels)
-      - Pooling: Global Average Pooling (2048-d) concatenated with Quadrant Token Aggregator (2048-d)
-      - Output: Global feature vector F_Global of dimension 4096 (if use_quadrant_tokens) else 2048
-    """
-
-    def __init__(
-        self,
-        pretrained: bool = True,
-        use_cbam: bool = True,
-        use_nonlocal: bool = True,
-        use_quadrant_tokens: bool = True,
-    ):
-        super().__init__()
-        weights = models.ResNet50_Weights.DEFAULT if pretrained else None
-        base_resnet = models.resnet50(weights=weights)
-
-        # ResNet stem and stages
-        self.conv1 = base_resnet.conv1
-        self.bn1 = base_resnet.bn1
-        self.relu = base_resnet.relu
-        self.maxpool = base_resnet.maxpool
-        self.layer1 = base_resnet.layer1
-        self.layer2 = base_resnet.layer2
-        self.layer3 = base_resnet.layer3
-        self.layer4 = base_resnet.layer4
-
-        self.use_nonlocal = use_nonlocal
-        if use_nonlocal:
-            self.non_local = NonLocalBlock2D(in_channels=2048)
-
-        self.use_cbam = use_cbam
-        if use_cbam:
-            self.cbam = CBAM(in_channels=2048, reduction_ratio=16)
-
-        self.use_quadrant_tokens = use_quadrant_tokens
-        if use_quadrant_tokens:
-            self.quadrant_agg = QuadrantTokenAggregator(in_channels=2048)
-
-        self.gap = nn.AdaptiveAvgPool2d((1, 1))
-        self.out_dim = 2048 + (2048 if use_quadrant_tokens else 0)
-
-        # Cache for Grad-CAM activations
-        self.last_feature_map: Optional[torch.Tensor] = None
-
-    def extract_feature_map(self, x: torch.Tensor) -> torch.Tensor:
-        """Extract spatial feature map through layer4 with optional attention."""
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = self.relu(x)
-        x = self.maxpool(x)
-        x = self.layer1(x)
-        x = self.layer2(x)
-        x = self.layer3(x)
-        x = self.layer4(x)
-
-        if self.use_nonlocal:
-            x = self.non_local(x)
-        if self.use_cbam:
-            x = self.cbam(x)
-
-        self.last_feature_map = x
-        return x
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass generating F_Global vector [B, out_dim]."""
-        feat_map = self.extract_feature_map(x)
-        gap_feat = torch.flatten(self.gap(feat_map), 1)
-
-        if self.use_quadrant_tokens:
-            quad_feat = self.quadrant_agg(feat_map)
-            out = torch.cat([gap_feat, quad_feat], dim=1)
-        else:
-            out = gap_feat
-
-        return out
-
-
-# Public canonical alias
-GlobalContextStream = GlobalBranch
-
-# %% [markdown]
-# ### Module `models.streams.local_mil`
-
-# %%
-"""Local Multi-Instance Learning (MIL) stream with Dual Pooling."""
-
-from typing import Optional, Tuple
-import torch
-import torch.nn as nn
-from torchvision import models
-
-
-class GatedAttentionPool(nn.Module):
-    """Gated Attention Mechanism for Multiple Instance Learning (Ilse et al., 2018).
-
-    Learns instance-level attention weights:
-        a_k = softmax(w^T (tanh(V h_k) * sigmoid(U h_k)))
-    Enables lesion counting and spatial density aggregation.
-    """
-
-    def __init__(self, in_features: int = 1280, hidden_dim: int = 128):
-        super().__init__()
-        self.attention_v = nn.Sequential(nn.Linear(in_features, hidden_dim), nn.Tanh())
-        self.attention_u = nn.Sequential(nn.Linear(in_features, hidden_dim), nn.Sigmoid())
-        self.attention_weights = nn.Linear(hidden_dim, 1)
-        self.last_attention_weights: Optional[torch.Tensor] = None
-
-    def forward(self, x: torch.Tensor, patch_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """
-        Args:
-            x: Patch features [B, K, in_features]
-            patch_mask: Optional boolean tensor [B, K] (True = valid foreground patch)
-        Returns:
-            weighted_out: Bag-level representation [B, in_features]
-        """
-        a_v = self.attention_v(x)
-        a_u = self.attention_u(x)
-        a = self.attention_weights(a_v * a_u)  # [B, K, 1]
-
-        if patch_mask is not None:
-            mask_3d = patch_mask.bool().unsqueeze(-1)  # [B, K, 1]
-            a = a.masked_fill(~mask_3d, -1e4)
-
-        a = torch.softmax(a, dim=1)  # [B, K, 1]
-        self.last_attention_weights = a.detach()
-
-        weighted_out = torch.sum(x * a, dim=1)  # [B, in_features]
-        return weighted_out
-
-
-class LocalMILBranch(nn.Module):
-    """Local Multi-Instance Learning Branch with Dual Pooling.
-
-    Processes K native-resolution foreground patches:
-      - Patch Backbone: Pre-trained EfficientNet-B0
-      - Pooling per patch: AdaptiveAvgPool2d -> [B, K, 1280]
-      - Dual Aggregation:
-          1. 1D Max-Pooling (extreme focal lesion detector) -> [B, 1280]
-          2. Gated Attention Pooling (lesion density aggregator) -> [B, 1280]
-      - Output: F_Local vector of dimension 2560 (1280 + 1280) if use_dual_pooling else 1280
-    """
-
-    def __init__(self, pretrained: bool = True, use_dual_pooling: bool = True):
-        super().__init__()
-        weights = models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
-        base_effnet = models.efficientnet_b0(weights=weights)
-
-        self.features = base_effnet.features
-        self.gap = nn.AdaptiveAvgPool2d((1, 1))
-        self.patch_dim = 1280
-        self.use_dual_pooling = use_dual_pooling
-
-        if use_dual_pooling:
-            self.gated_pool = GatedAttentionPool(in_features=self.patch_dim, hidden_dim=128)
-            self.out_dim = self.patch_dim * 2  # 2560
-        else:
-            self.gated_pool = None
-            self.out_dim = self.patch_dim      # 1280
-
-    def forward(self, patches: torch.Tensor, patch_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """
-        Args:
-            patches: Tensor of shape [B, K, 3, H_p, W_p]
-            patch_mask: Optional boolean tensor [B, K]
-        Returns:
-            f_local: Aggregated local feature vector [B, out_dim]
-        """
-        B, K, C, H, W = patches.shape
-        flat_patches = patches.view(B * K, C, H, W)
-        patch_feats = self.features(flat_patches)
-        patch_feats = self.gap(patch_feats)
-        patch_feats = torch.flatten(patch_feats, 1)
-        patch_feats = patch_feats.view(B, K, self.patch_dim)
-
-        # 1. 1D Max-Pooling (focal lesions)
-        if patch_mask is not None:
-            bool_mask = patch_mask.bool()
-            masked_feats = patch_feats.masked_fill(~bool_mask.unsqueeze(-1), -1e4)
-            max_pooled, _ = torch.max(masked_feats, dim=1)
-        else:
-            max_pooled, _ = torch.max(patch_feats, dim=1)
-
-        if self.use_dual_pooling and self.gated_pool is not None:
-            # 2. Gated Attention Pooling (lesion density)
-            att_pooled = self.gated_pool(patch_feats, patch_mask=patch_mask)
-            f_local = torch.cat([max_pooled, att_pooled], dim=1)
-        else:
-            f_local = max_pooled
-
-        return f_local
-
-# %% [markdown]
-# ### Module `experiments.mlwa.models_adapters`
-
-# %%
-"""Decoupled model, head, link, and checkpoint adapters for MLWA journal experiments."""
-
-
-import hashlib
-import math
-from typing import Any, Dict, List, Optional, Sequence
-
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torchvision import models
-
-LegacyCLMHead = CumulativeLinkModelQWKHead
-LegacyCORALHead = CORALHead
-LegacyCORNHead = CORNHead
-LegacySoftmaxCEHead = SoftmaxCEHead
-LegacySoftmaxQWKHead = SoftmaxQWKHead
-
-
-class JournalSoftmaxHead(nn.Module):
-    """Pure Softmax categorical output head (probabilities only; decoder externalized)."""
-
-    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.fc = nn.Linear(in_features, num_classes)
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        device_type = "cuda" if x.is_cuda else "cpu"
-        with torch.amp.autocast(device_type, enabled=False):
-            logits = self.fc(x.float())
-            probs = F.softmax(logits, dim=1)
-        return {
-            "logits": logits,
-            "probs": probs,
-            "preds": torch.argmax(probs, dim=1),
-        }
-
-
-def _safe_clm_cdf(u: torch.Tensor, link: str) -> torch.Tensor:
-    """Evaluate strictly valid FP32 CDF F(u) = P(Y <= k | u = theta_k - s) with finite gradients."""
-    if link == "logit":
-        return torch.sigmoid(u)
-    if link == "cloglog":
-        # Stable 1 - exp(-exp(u)): -expm1(-exp(u)) avoids cancellation near u -> -inf,
-        # while smooth clamping keeps exp(u) finite cleanly without NaN gradients.
-        u_safe = torch.clamp(u, min=-30.0, max=4.0)
-        return -torch.expm1(-torch.exp(u_safe))
-    if link == "probit":
-        return 0.5 * (1.0 + torch.erf(u / math.sqrt(2.0)))
-    raise ValueError(f"Unsupported CLM link '{link}'. Expected 'cloglog', 'logit', or 'probit'.")
-
-
-class JournalCLMHead(nn.Module):
-    """Cumulative Link Model head with explicit link separation (cloglog | logit | probit) in FP32."""
-
-    def __init__(self, in_features: int = 512, num_classes: int = 5, link: str = "cloglog") -> None:
-        super().__init__()
-        if link not in ("cloglog", "logit", "probit"):
-            raise ValueError(f"Unsupported CLM link '{link}'.")
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.num_cutpoints = num_classes - 1
-        self.link = link
-
-        self.score_fc = nn.Linear(in_features, 1, bias=False)
-        nn.init.zeros_(self.score_fc.weight)
-
-        self.first_cutpoint = nn.Parameter(torch.tensor(-1.5))
-        self.cutpoint_increments = nn.Parameter(torch.ones(self.num_cutpoints - 1) * -0.5)
-
-    def get_monotonic_cutpoints(self) -> torch.Tensor:
-        increments = F.softplus(self.cutpoint_increments.float()) + 1e-4
-        pts = [self.first_cutpoint.float()]
-        for inc in increments:
-            pts.append(pts[-1] + inc)
-        return torch.stack(pts)
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        device_type = "cuda" if x.is_cuda else "cpu"
-        with torch.amp.autocast(device_type, enabled=False):
-            x_f32 = x.float()
-            s = self.score_fc(x_f32).squeeze(1)
-            cutpoints = self.get_monotonic_cutpoints()
-            u = cutpoints.unsqueeze(0) - s.unsqueeze(1)
-            cum_probs = _safe_clm_cdf(u, self.link)
-            cum_probs = torch.clamp(cum_probs, min=0.0, max=1.0)
-            rank_probs = 1.0 - cum_probs
-
-            # Compute exact non-negative interval differences without altering ordering
-            cols = [cum_probs[:, 0:1]]
-            for k in range(1, self.num_cutpoints):
-                cols.append((cum_probs[:, k : k + 1] - cum_probs[:, k - 1 : k]).clamp(min=0.0))
-            cols.append((1.0 - cum_probs[:, -1:]).clamp(min=0.0))
-            probs = torch.cat(cols, dim=1)
-            probs_sum = probs.sum(dim=1, keepdim=True)
-            probs = torch.where(probs_sum > 0.0, probs / probs_sum, torch.full_like(probs, 1.0 / self.num_classes))
-
-            expected_grade = (probs * torch.arange(self.num_classes, device=x.device, dtype=torch.float32)).sum(dim=1)
-            preds_round = torch.round(expected_grade).clamp(0, self.num_classes - 1).long()
-
-        return {
-            "severity_score": s,
-            "latent_score": s,
-            "cutpoints": cutpoints,
-            "thetas": cutpoints,
-            "cum_probs": cum_probs,
-            "rank_probs": rank_probs,
-            "probs": probs,
-            "expected_grade": expected_grade,
-            "preds": preds_round,
-        }
-
-
-class JournalCORALHead(nn.Module):
-    """CORAL head that explicitly reports threshold crossings instead of silently masking them."""
-
-    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.num_thresholds = num_classes - 1
-        self.linear = nn.Linear(in_features, 1, bias=False)
-        self.biases = nn.Parameter(torch.linspace(2.0, -2.0, self.num_thresholds))
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        device_type = "cuda" if x.is_cuda else "cpu"
-        with torch.amp.autocast(device_type, enabled=False):
-            rank_logits = self.linear(x.float()) + self.biases.float()
-            raw_rank_probs = torch.sigmoid(rank_logits)
-            preds = torch.sum(raw_rank_probs > 0.5, dim=1).long()
-
-            # Compute raw consecutive differences BEFORE any repair
-            cols = [1.0 - raw_rank_probs[:, 0:1]]
-            for k in range(1, self.num_thresholds):
-                cols.append(raw_rank_probs[:, k - 1 : k] - raw_rank_probs[:, k : k + 1])
-            cols.append(raw_rank_probs[:, -1:])
-            raw_interval_diffs = torch.cat(cols, dim=1)
-
-            crossing_amount = (-torch.diff(raw_rank_probs, dim=1)).clamp(min=0.0)
-            # Note: valid non-increasing sequence has P(y > k) <= P(y > k-1) => diff <= 0
-            positive_jump = torch.diff(raw_rank_probs, dim=1) > 1e-6
-            has_crossing = positive_jump.any(dim=1)
-            probs = raw_interval_diffs.clamp(min=0.0)
-            probs = probs / probs.sum(dim=1, keepdim=True).clamp(min=1e-12)
-
-        return {
-            "rank_logits": rank_logits,
-            "rank_probs": raw_rank_probs,
-            "raw_interval_diffs": raw_interval_diffs,
-            "crossing_amount": crossing_amount,
-            "has_threshold_crossing": has_crossing,
-            "monotonicity_violation_rate": has_crossing.float().mean(),
-            "probs": probs,
-            "preds": preds,
-        }
-
-
-class JournalCORNHead(nn.Module):
-    """CORN conditional ordinal head preserving strict rank consistency."""
-
-    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.num_classes = num_classes
-        self.num_thresholds = num_classes - 1
-        self.fc = nn.Linear(in_features, self.num_thresholds)
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        device_type = "cuda" if x.is_cuda else "cpu"
-        with torch.amp.autocast(device_type, enabled=False):
-            cond_logits = self.fc(x.float())
-            cond_probs = torch.sigmoid(cond_logits)
-            cum_probs = torch.cumprod(cond_probs, dim=1)
-            preds = torch.sum(cum_probs > 0.5, dim=1).long()
-
-            cols = [1.0 - cum_probs[:, 0:1]]
-            for k in range(1, self.num_thresholds):
-                cols.append(cum_probs[:, k - 1 : k] - cum_probs[:, k : k + 1])
-            cols.append(cum_probs[:, -1:])
-            raw_interval_diffs = torch.cat(cols, dim=1)
-
-            positive_jump = torch.diff(cum_probs, dim=1) > 1e-6
-            has_crossing = positive_jump.any(dim=1)
-            probs = raw_interval_diffs.clamp(min=0.0)
-            probs = probs / probs.sum(dim=1, keepdim=True).clamp(min=1e-12)
-
-        return {
-            "cond_logits": cond_logits,
-            "cond_probs": cond_probs,
-            "cum_probs": cum_probs,
-            "rank_probs": cum_probs,
-            "raw_interval_diffs": raw_interval_diffs,
-            "has_threshold_crossing": has_crossing,
-            "monotonicity_violation_rate": has_crossing.float().mean(),
-            "probs": probs,
-            "preds": preds,
-        }
-
-
-class JournalDualBranchEncoder(nn.Module):
-    """4096-D global + 2560-D local -> 6656-D -> 512-D encoder with whole-bag patch chunking."""
-
-    def __init__(self, spec: ModelSpec) -> None:
-        super().__init__()
-        self.architecture_id = spec.architecture_id
-        self.use_local_branch = spec.use_local_branch
-        self.latent_dim = spec.fusion_dim
-        self.eval_patch_chunk_size = spec.eval_patch_chunk_size
-
-        self.global_branch = GlobalBranch(
-            pretrained=spec.pretrained,
-            use_cbam=spec.use_cbam,
-            use_nonlocal=spec.use_nonlocal,
-            use_quadrant_tokens=spec.use_quadrant_tokens,
-        )
-        if spec.use_local_branch:
-            self.local_mil_branch = LocalMILBranch(pretrained=spec.pretrained, use_dual_pooling=True)
-            local_dim = self.local_mil_branch.out_dim
-        else:
-            self.local_mil_branch = None
-            local_dim = 0
-
-        self.fusion = DualBranchFusion(
-            global_dim=self.global_branch.out_dim,
-            local_dim=local_dim,
-            fusion_dim=spec.fusion_dim,
-            use_local_branch=spec.use_local_branch,
-            dropout_rate=spec.dropout,
-        )
-
-    def _encode_local_whole_bag(
-        self,
-        local_patches: torch.Tensor,
-        patch_mask: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Encode patches in chunks while keeping whole-bag max and gated-attention pooling intact."""
-        mil = self.local_mil_branch
-        assert mil is not None
-        bsz, k_patches, c, h, w = local_patches.shape
-        flat_patches = local_patches.view(bsz * k_patches, c, h, w)
-        chunk = flat_patches.shape[0] if self.eval_patch_chunk_size is None else max(1, int(self.eval_patch_chunk_size))
-
-        if not self.training and flat_patches.shape[0] > chunk:
-            chunks = []
-            for start in range(0, flat_patches.shape[0], chunk):
-                feats = mil.features(flat_patches[start : start + chunk])
-                chunks.append(torch.flatten(mil.gap(feats), 1))
-            patch_feats = torch.cat(chunks, dim=0)
-        else:
-            patch_feats = torch.flatten(mil.gap(mil.features(flat_patches)), 1)
-
-        patch_feats = patch_feats.view(bsz, k_patches, mil.patch_dim)
-        if patch_mask is not None:
-            masked_feats = patch_feats.masked_fill(~patch_mask.unsqueeze(-1), -1e4)
-            max_pooled, _ = torch.max(masked_feats, dim=1)
-        else:
-            max_pooled, _ = torch.max(patch_feats, dim=1)
-
-        if mil.use_dual_pooling:
-            att_pooled = mil.gated_pool(patch_feats, patch_mask=patch_mask)
-            return torch.cat([max_pooled, att_pooled], dim=1)
-        return max_pooled
-
-    def forward(
-        self,
-        global_img: torch.Tensor,
-        local_patches: Optional[torch.Tensor] = None,
-        patch_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        f_global = self.global_branch(global_img)
-        if self.use_local_branch and self.local_mil_branch is not None:
-            if local_patches is None:
-                raise ValueError("local_patches is required when use_local_branch=True.")
-            f_local = self._encode_local_whole_bag(local_patches, patch_mask=patch_mask)
-            return self.fusion(f_global, f_local)
-        return self.fusion(f_global, None)
-
-
-class JournalGlobalResNet50Encoder(nn.Module):
-    """Single-branch ResNet-50 + 512-D projection (for explicit fallback tier only)."""
-
-    def __init__(self, spec: ModelSpec) -> None:
-        super().__init__()
-        self.architecture_id = spec.architecture_id
-        self.latent_dim = spec.fusion_dim
-        weights = models.ResNet50_Weights.DEFAULT if spec.pretrained else None
-        base = models.resnet50(weights=weights)
-        self.stem = nn.Sequential(base.conv1, base.bn1, base.relu, base.maxpool)
-        self.layer1 = base.layer1
-        self.layer2 = base.layer2
-        self.layer3 = base.layer3
-        self.layer4 = base.layer4
-        self.gap = nn.AdaptiveAvgPool2d((1, 1))
-        self.proj = nn.Sequential(
-            nn.Linear(2048, spec.fusion_dim),
-            nn.LayerNorm(spec.fusion_dim),
-            nn.Mish(),
-            nn.Dropout(0.2),
-        )
-
-    def forward(
-        self,
-        global_img: torch.Tensor,
-        local_patches: Optional[torch.Tensor] = None,
-        patch_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        out = self.stem(global_img)
-        out = self.layer1(out)
-        out = self.layer2(out)
-        out = self.layer3(out)
-        out = self.layer4(out)
-        return self.proj(self.gap(out).flatten(1))
-
-
-class JournalGradingModel(nn.Module):
-    """Complete decoupled journal model pairing an encoder adapter and output head."""
-
-    def __init__(self, spec: ModelSpec) -> None:
-        super().__init__()
-        self.spec = spec
-        self.architecture_id = spec.architecture_id
-        self.preprocessing_id = spec.preprocessing_id
-        self.forward_id = f"{spec.architecture_id}__{spec.head_type}_{spec.clm_link}"
-
-        if spec.architecture_id == "dual_branch_mil_v1":
-            self.encoder: nn.Module = JournalDualBranchEncoder(spec)
-        elif spec.architecture_id == "global_resnet50_v1":
-            self.encoder = JournalGlobalResNet50Encoder(spec)
-        else:
-            raise ValueError(f"Unsupported architecture_id '{spec.architecture_id}'.")
-
-        if spec.head_type == "softmax":
-            self.head: nn.Module = JournalSoftmaxHead(in_features=spec.fusion_dim, num_classes=5)
-        elif spec.head_type == "clm":
-            self.head = JournalCLMHead(in_features=spec.fusion_dim, num_classes=5, link=spec.clm_link)
-        elif spec.head_type == "coral":
-            self.head = JournalCORALHead(in_features=spec.fusion_dim, num_classes=5)
-        elif spec.head_type == "corn":
-            self.head = JournalCORNHead(in_features=spec.fusion_dim, num_classes=5)
-        else:
-            raise ValueError(f"Unsupported head_type '{spec.head_type}'.")
-
-    def shared_encoder_digest(self) -> str:
-        """SHA-256 of encoder state_dict tensors so shared initialization across cells is verifiable."""
-        h = hashlib.sha256()
-        for name, tensor in sorted(self.encoder.state_dict().items()):
-            h.update(name.encode("utf-8"))
-            h.update(tensor.detach().cpu().contiguous().numpy().tobytes())
-        return h.hexdigest()
-
-    def forward(
-        self,
-        global_img: torch.Tensor,
-        local_patches: Optional[torch.Tensor] = None,
-        patch_mask: Optional[torch.Tensor] = None,
-    ) -> Dict[str, torch.Tensor]:
-        latent = self.encoder(global_img, local_patches=local_patches, patch_mask=patch_mask)
-        out = self.head(latent)
-        out["latent"] = latent
-        return out
-
-
-class PooledResNet50StemProjAdapter(nn.Module):
-    """Strict adapter for historical pooled head ablation checkpoints using stem/layer1..4/proj keys."""
-
-    architecture_id = "pooled_resnet50_stem_proj_v1"
-    preprocessing_id = "ben_graham_green_512"
-
-    def __init__(self, head_type: str) -> None:
-        super().__init__()
-        self.head_type = head_type
-        base = models.resnet50(weights=None)
-        self.stem = nn.Sequential(base.conv1, base.bn1, base.relu, base.maxpool)
-        self.layer1 = base.layer1
-        self.layer2 = base.layer2
-        self.layer3 = base.layer3
-        self.layer4 = base.layer4
-        self.gap = nn.AdaptiveAvgPool2d((1, 1))
-        self.proj = nn.Sequential(
-            nn.Linear(2048, 512),
-            nn.LayerNorm(512),
-            nn.Mish(),
-            nn.Dropout(0.2),
-        )
-        mapping = {
-            "Softmax_CE": lambda: LegacySoftmaxCEHead(512, 5),
-            "Softmax_QWK": lambda: LegacySoftmaxQWKHead(512, 5, qwk_weight=0.4),
-            "CORAL": lambda: LegacyCORALHead(512, 5),
-            "CORN": lambda: LegacyCORNHead(512, 5),
-            "CLM_QWK": lambda: LegacyCLMHead(512, 5, qwk_weight=0.4),
-        }
-        if head_type not in mapping:
-            raise ValueError(f"Unknown pooled head_type '{head_type}'.")
-        self.head = mapping[head_type]()
-
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        out = self.stem(x)
-        out = self.layer1(out)
-        out = self.layer2(out)
-        out = self.layer3(out)
-        out = self.layer4(out)
-        z = self.proj(self.gap(out).flatten(1))
-        res = self.head(z)
-        res["latent"] = z
-        return res
-
-# %% [markdown]
-# ### Module `experiments.mlwa.objectives`
-
-# %%
-"""Training objectives, symmetric QWK warmup, Cui CB-CE, Menon logit adjustment, and Galdran CSR."""
-
-
-from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
-
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-
-@dataclass
-class ObjectiveOutput:
-    total_loss: torch.Tensor
-    base_loss: float
-    qwk_loss: float
-    aux_loss: float
-    active_qwk_weight: float
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-
-def compute_qwk_weight(epoch: int, spec: ObjectiveSpec) -> float:
-    """Symmetric QWK lambda schedule shared identically by Softmax+QWK and CLM+QWK."""
-    if not spec.use_qwk:
-        return 0.0
-    if spec.qwk_schedule_mode == "fixed":
-        return float(spec.target_qwk_weight)
-    warmup = max(1, int(spec.qwk_warmup_epochs))
-    progress = min(1.0, max(1, int(epoch)) / float(warmup))
-    return float(progress * spec.target_qwk_weight)
-
-
-def compute_cui_effective_weights(
-    class_counts: np.ndarray,
-    beta: float = 0.9999,
-) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Cui et al. (CVPR 2019) class-balanced weights inversely proportional to (1 - beta^n) / (1 - beta)."""
-    counts = np.asarray(class_counts, dtype=np.float64)
-    if counts.ndim != 1 or len(counts) != 5:
-        raise ValueError(f"Expected 5-class natural source_train counts, got shape {counts.shape}.")
-    if not (0.0 <= beta < 1.0):
-        raise ValueError(f"beta must lie in [0, 1), got {beta}.")
-
-    observed = counts > 0
-    if not observed.any():
-        raise ValueError("Cannot compute Cui effective-number weights with zero total samples.")
-
-    weights = np.zeros_like(counts, dtype=np.float64)
-    if beta == 0.0:
-        weights[observed] = 1.0
-        effective_nums = counts.copy()
-    else:
-        log_beta = np.log(beta)
-        effective_nums = np.zeros_like(counts, dtype=np.float64)
-        # Use -expm1(n * log(beta)) / (1 - beta) for high numerical accuracy near beta -> 1.
-        effective_nums[observed] = -np.expm1(counts[observed] * log_beta) / (1.0 - beta)
-        weights[observed] = 1.0 / effective_nums[observed]
-        mean_obs = float(weights[observed].mean())
-        weights[observed] = weights[observed] / mean_obs
-
-    absent_classes = [int(i) for i in range(5) if not observed[i]]
-    meta = {
-        "beta": float(beta),
-        "natural_counts": [int(c) for c in counts.tolist()],
-        "absent_classes": absent_classes,
-        "weights": [float(w) for w in weights.tolist()],
-    }
-    return weights.astype(np.float32), meta
-
-
-def compute_menon_log_prior(class_counts: np.ndarray, smoothing: float = 0.0) -> np.ndarray:
-    """Compute natural source_train class priors for Menon et al. (ICLR 2021) logit adjustment."""
-    counts = np.asarray(class_counts, dtype=np.float64) + float(smoothing)
-    if (counts < 0).any() or counts.sum() <= 0:
-        raise ValueError("Invalid class counts for Menon prior computation.")
-    probs = counts / counts.sum()
-    return np.log(np.maximum(probs, 1e-12)).astype(np.float32)
-
-
-class JournalObjective(nn.Module):
-    """Typed objective evaluator keeping likelihood, QWK, and rebalancing mechanisms explicit."""
-
-    def __init__(
-        self,
-        spec: ObjectiveSpec,
-        natural_train_counts: Optional[np.ndarray] = None,
-    ) -> None:
-        super().__init__()
-        self.spec = spec
-        self.qwk_loss_fn = ContinuousQWKLoss(num_classes=5)
-        self.meta: Dict[str, Any] = {"objective_id": spec.objective_id}
-
-        self.register_buffer("cui_weights", torch.ones(5, dtype=torch.float32))
-        self.register_buffer("log_prior", torch.zeros(5, dtype=torch.float32))
-
-        if spec.objective_id in ("cui_cb_ce", "clm_cui_weighted_nll"):
-            if natural_train_counts is None:
-                raise ValueError(f"Objective '{spec.objective_id}' requires natural source_train class counts.")
-            w, w_meta = compute_cui_effective_weights(natural_train_counts, beta=spec.cui_beta)
-            self.cui_weights.copy_(torch.from_numpy(w))
-            self.meta["cui"] = w_meta
-
-        if spec.objective_id in ("menon_logit_adj_ce", "clm_logprob_adjusted_nll"):
-            if natural_train_counts is None:
-                raise ValueError(f"Objective '{spec.objective_id}' requires natural source_train class counts.")
-            # Smooth minimally only if an observed fold somehow lacks a class; natural counts > 0 here.
-            smooth = 1.0 if (np.asarray(natural_train_counts) == 0).any() else 0.0
-            lp = compute_menon_log_prior(natural_train_counts, smoothing=smooth)
-            self.log_prior.copy_(torch.from_numpy(lp))
-            self.meta["menon"] = {
-                "tau_train": float(spec.logit_adj_tau_train),
-                "log_prior": [float(x) for x in lp.tolist()],
-                "smoothing_used": smooth,
-            }
-
-        # Precompute Galdran cost matrix M_{y, c} = |y - c|^p
-        grid = torch.arange(5, dtype=torch.float32)
-        cost_mat = torch.abs(grid.unsqueeze(1) - grid.unsqueeze(0)) ** float(spec.galdran_power)
-        self.register_buffer("galdran_cost", cost_mat)
-
-    def compute(
-        self,
-        outputs: Dict[str, torch.Tensor],
-        targets: torch.Tensor,
-        epoch: int = 1,
-    ) -> ObjectiveOutput:
-        oid = self.spec.objective_id
-        targets = targets.long()
-        active_qwk = compute_qwk_weight(epoch, self.spec)
-
-        if oid == "softmax_ce":
-            base = F.cross_entropy(outputs["logits"].float(), targets)
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        if oid == "softmax_ce_qwk":
-            base = F.cross_entropy(outputs["logits"].float(), targets)
-            qwk = self.qwk_loss_fn(outputs["probs"].float(), targets)
-            total = base + active_qwk * qwk
-            return ObjectiveOutput(total, float(base.detach().item()), float(qwk.detach().item()), 0.0, active_qwk, self.meta)
-
-        if oid == "clm_nll":
-            probs = outputs["probs"].float()
-            p_y = probs[torch.arange(targets.size(0), device=targets.device), targets]
-            base = -torch.log(torch.clamp(p_y, min=1e-12)).mean()
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        if oid == "clm_nll_qwk":
-            probs = outputs["probs"].float()
-            p_y = probs[torch.arange(targets.size(0), device=targets.device), targets]
-            base = -torch.log(torch.clamp(p_y, min=1e-12)).mean()
-            qwk = self.qwk_loss_fn(probs, targets)
-            total = base + active_qwk * qwk
-            return ObjectiveOutput(total, float(base.detach().item()), float(qwk.detach().item()), 0.0, active_qwk, self.meta)
-
-        if oid == "cui_cb_ce":
-            w = self.cui_weights.to(targets.device)
-            per_sample = F.cross_entropy(outputs["logits"].float(), targets, reduction="none")
-            sample_w = w[targets]
-            denom = sample_w.sum().clamp(min=1e-12)
-            base = (per_sample * sample_w).sum() / denom
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        if oid == "menon_logit_adj_ce":
-            # Training-time logit adjustment adds +tau * log(pi) before CE (Menon et al., ICLR 2021).
-            adj_logits = outputs["logits"].float() + float(self.spec.logit_adj_tau_train) * self.log_prior.to(targets.device).unsqueeze(0)
-            base = F.cross_entropy(adj_logits, targets)
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        if oid == "clm_cui_weighted_nll":
-            probs = outputs["probs"].float()
-            p_y = probs[torch.arange(targets.size(0), device=targets.device), targets]
-            per_sample = -torch.log(torch.clamp(p_y, min=1e-12))
-            sample_w = self.cui_weights.to(targets.device)[targets]
-            base = (per_sample * sample_w).sum() / sample_w.sum().clamp(min=1e-12)
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        if oid == "clm_logprob_adjusted_nll":
-            log_probs = torch.log(torch.clamp(outputs["probs"].float(), min=1e-12))
-            adj = log_probs + float(self.spec.logit_adj_tau_train) * self.log_prior.to(targets.device).unsqueeze(0)
-            base = F.cross_entropy(adj, targets)
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        if oid == "galdran_cost_sensitive_ce":
-            logits = outputs["logits"].float()
-            probs = outputs["probs"].float()
-            base = F.cross_entropy(logits, targets)
-            cost_rows = self.galdran_cost.to(targets.device)[targets]
-            reg = torch.sum(cost_rows * probs, dim=1).mean()
-            total = base + float(self.spec.galdran_lambda) * reg
-            return ObjectiveOutput(total, float(base.detach().item()), 0.0, float(reg.detach().item()), 0.0, self.meta)
-
-        if oid == "coral_bce":
-            rank_logits = outputs["rank_logits"].float()
-            binary_targets = torch.stack([(targets > k).float() for k in range(4)], dim=1)
-            base = F.binary_cross_entropy_with_logits(rank_logits, binary_targets, reduction="mean")
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        if oid == "corn_bce":
-            cond_logits = outputs["cond_logits"].float()
-            losses = []
-            for k in range(4):
-                mask = targets >= k
-                if mask.any():
-                    losses.append(F.binary_cross_entropy_with_logits(cond_logits[mask, k], (targets[mask] > k).float()))
-            base = torch.stack(losses).mean() if losses else torch.tensor(0.0, device=targets.device, requires_grad=True)
-            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
-
-        raise ValueError(f"Unhandled objective_id '{oid}'.")
-
-# %% [markdown]
-# ### Module `experiments.mlwa.plan`
+# ### Embedded `experiments.mlwa.plan`
 
 # %%
 """Draft/Frozen verification and reproducible locking for docs/mlwa/analysis_plan.md."""
-
-
-import argparse
-import hashlib
-import json
-import re
-import subprocess
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
 
 
 def _parse_plan_metadata(text: str) -> Dict[str, str]:
@@ -2556,1002 +1483,336 @@ def inspect_analysis_plan_status(
     }
 
 # %% [markdown]
-# ### Module `data.fov`
+# ### Embedded `experiments.mlwa.registry`
 
 # %%
-"""Morphological Field-of-View (FOV) mask computation for fundus photographs."""
-
-from typing import Any, Optional, Tuple
-import cv2
-import numpy as np
-
-
-def compute_fov_mask(
-    img_np: np.ndarray,
-    erode_px: int = 15,
-    threshold: Optional[int] = None,
-    kernel_size: int = 25,
-    **kwargs: Any,
-) -> np.ndarray:
-    """Computes the true retinal Field-of-View (FOV) binary mask for a single fundus image.
-
-    4-Step Pipeline:
-        1. Green Channel + Otsu's or fixed Thresholding: Dynamically calculates optimal
-           bimodal threshold or uses fixed threshold.
-        2. Morphological Close & Open (ellipse): Seals internal vessel holes and removes noise.
-        3. Largest Connected Component: Strictly retains the main retinal disk (removes artifacts/watermarks).
-        4. Inward Morphological Erosion (erode_px): Strips away peripheral edge vignetting/halos.
-
-    Args:
-        img_np: Input fundus image array (H, W, 3) in RGB/BGR or (H, W) grayscale.
-        erode_px: Inward erosion radius in pixels to remove peripheral halo artifacts.
-        threshold: Optional fixed threshold. If None, Otsu's adaptive threshold is used.
-        kernel_size: Kernel dimension for morphological closing and opening.
-
-    Returns:
-        Boolean 2D array of shape (H, W) where True indicates valid retinal aperture.
-    """
-    if img_np is None or img_np.size == 0:
-        return np.zeros((1, 1), dtype=bool)
-
-    if img_np.ndim == 3:
-        # Green channel offers highest absorption contrast for retinal boundaries
-        gray = img_np[:, :, 1] if img_np.shape[2] == 3 else img_np[:, :, 0]
-    else:
-        gray = img_np
-
-    # 1. Thresholding
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    if threshold is not None and threshold > 0:
-        _, binary = cv2.threshold(blurred, threshold, 255, cv2.THRESH_BINARY)
-    else:
-        _, binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-    # 2. Morphological Close & Open
-    k_size = max(3, kernel_size if kernel_size % 2 == 1 else kernel_size + 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
-    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-    cleaned = cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel)
-
-    # 3. Largest Connected Component
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
-    if num_labels > 1:
-        largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-        fov_mask = (labels == largest_label).astype(np.uint8) * 255
-    else:
-        fov_mask = cleaned
-
-    # 4. Inward Erosion
-    if erode_px > 0:
-        kernel_erode = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (erode_px * 2 + 1, erode_px * 2 + 1)
-        )
-        fov_mask = cv2.erode(fov_mask, kernel_erode)
-
-    return fov_mask > 0
-
-
-compute_morphological_fov_mask = compute_fov_mask
-
-
-def apply_fov_mask(
-    img: np.ndarray,
-    mask: np.ndarray,
-    fill_value: int = 0,
-) -> np.ndarray:
-    """Sets all pixels outside the FOV mask to fill_value."""
-    out = img.copy()
-    out[~mask] = fill_value
-    return out
-
-
-def compute_soft_fov_mask(
-    img_np: np.ndarray,
-    blur_sigma: float = 5.0,
-    **kwargs: Any,
-) -> np.ndarray:
-    """Computes a soft-edged continuous [0, 1] FOV mask."""
-    hard_mask = compute_fov_mask(img_np, **kwargs).astype(np.float32)
-    ksize = int(blur_sigma * 4) + 1
-    if ksize % 2 == 0:
-        ksize += 1
-    soft_mask = cv2.GaussianBlur(hard_mask, (ksize, ksize), blur_sigma)
-    return np.clip(soft_mask, 0.0, 1.0)
-
-
-def extract_circular_fov_region(
-    img_np: np.ndarray,
-    mask: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Crops the image and mask to the bounding box of the circular FOV."""
-    if mask is None:
-        mask = compute_fov_mask(img_np)
-    y_indices, x_indices = np.where(mask)
-    if len(y_indices) == 0:
-        return img_np, mask
-    y_min, y_max = y_indices.min(), y_indices.max()
-    x_min, x_max = x_indices.min(), x_indices.max()
-    return img_np[y_min : y_max + 1, x_min : x_max + 1], mask[y_min : y_max + 1, x_min : x_max + 1]
-
-
-def filter_features_by_fov(
-    features: np.ndarray,
-    fov_mask: np.ndarray,
-    threshold: float = 0.5,
-) -> np.ndarray:
-    """Filters spatial features according to FOV coverage threshold."""
-    return features
-
-# %% [markdown]
-# ### Module `data.registry`
-
-# %%
-"""Cohort registry defining metadata, paths, and clinical protocol specifications."""
-
-from dataclasses import dataclass
-from typing import Dict, List, Optional
-
-
-@dataclass(frozen=True)
-class CohortSpec:
-    """Clinical and organizational specifications for a fundus image cohort."""
-
-    dataset_key: str
-    display_name: str
-    country: str
-    camera_device: str
-    field_of_view: str
-    grading_protocol: str
-    id_col: str
-    label_col: str
-    id_suffix: str = ""
-    csv_relative_path: str = ""
-    raw_img_dir: str = ""
-
-
-COHORT_REGISTRY: Dict[str, CohortSpec] = {
-    "aptos": CohortSpec(
-        dataset_key="aptos",
-        display_name="APTOS 2019",
-        country="India",
-        camera_device="Zeiss, Topcon",
-        field_of_view="45°",
-        grading_protocol="Single-grader ICDRS",
-        id_col="id_code",
-        label_col="diagnosis",
-        id_suffix=".png",
-        csv_relative_path="data/raw/aptos/train.csv",
-        raw_img_dir="data/raw/aptos/train_images",
-    ),
-    "ddr": CohortSpec(
-        dataset_key="ddr",
-        display_name="DDR",
-        country="China",
-        camera_device="Canon CR-2, Topcon",
-        field_of_view="45°",
-        grading_protocol="Multi-expert consensus",
-        id_col="image_id",
-        label_col="dr_level",
-        id_suffix=".jpg",
-        csv_relative_path="data/raw/ddr/train.csv",
-        raw_img_dir="data/raw/ddr/train",
-    ),
-    "deepdrid": CohortSpec(
-        dataset_key="deepdrid",
-        display_name="DeepDRiD",
-        country="China",
-        camera_device="Topcon TRC-NW400",
-        field_of_view="45°",
-        grading_protocol="2-field paired stereoscopic",
-        id_col="image_id",
-        label_col="patient_DR_Level",
-        id_suffix=".jpg",
-        csv_relative_path="data/raw/deepdrid/metadata.csv",
-        raw_img_dir="data/raw/deepdrid/images",
-    ),
-    "idrid": CohortSpec(
-        dataset_key="idrid",
-        display_name="IDRiD",
-        country="India",
-        camera_device="Kowa VX-10alpha",
-        field_of_view="50°",
-        grading_protocol="Dual-retina specialist panel",
-        id_col="Image name",
-        label_col="Retinopathy grade",
-        id_suffix=".jpg",
-        csv_relative_path="data/raw/idrid/train.csv",
-        raw_img_dir="data/raw/idrid/images",
-    ),
-    "messidor2": CohortSpec(
-        dataset_key="messidor2",
-        display_name="Messidor-2",
-        country="France",
-        camera_device="Topcon TRC NW6",
-        field_of_view="45°",
-        grading_protocol="Adjudicated multi-grader panel",
-        id_col="image_id",
-        label_col="adjudicated_dr_grade",
-        id_suffix=".jpg",
-        csv_relative_path="data/raw/messidor2/messidor_data.csv",
-        raw_img_dir="data/raw/messidor2/images",
-    ),
-    "eyepacs": CohortSpec(
-        dataset_key="eyepacs",
-        display_name="EyePACS",
-        country="USA",
-        camera_device="Centervue, Canon, Topcon",
-        field_of_view="45°",
-        grading_protocol="Tele-ophthalmology reading network",
-        id_col="image",
-        label_col="level",
-        id_suffix=".jpeg",
-        csv_relative_path="data/raw/eyepacs/trainLabels.csv",
-        raw_img_dir="data/raw/eyepacs/train",
-    ),
-}
-
-
-def get_cohort_spec(dataset_key: str) -> CohortSpec:
-    """Retrieves CohortSpec for a valid dataset key."""
-    key = dataset_key.strip().lower()
-    if key not in COHORT_REGISTRY:
-        raise KeyError(
-            f"Unknown dataset_key '{dataset_key}'. Registered keys: {list(COHORT_REGISTRY.keys())}"
-        )
-    return COHORT_REGISTRY[key]
-
-
-def list_registered_cohorts() -> List[str]:
-    """Returns list of registered dataset keys."""
-    return list(COHORT_REGISTRY.keys())
-
-# %% [markdown]
-# ### Module `data.metadata`
-
-# %%
-"""Canonical metadata record schema and validation for harmonized fundus datasets."""
-
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
-
-import pandas as pd
-
-
-@dataclass
-class MasterFundusRecord:
-    """Standardized record for an individual fundus photograph across all six cohorts."""
-
-    image_id: str
-    diagnosis: int
-    dataset_name: str
-    dataset_key: str
-    raw_full_path: str
-    native_path: str
-    patient_id: str
-    side: str = "unknown"
-    original_image_id: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        """Validates all field constraints according to data model specifications."""
-        if not self.image_id or not isinstance(self.image_id, str):
-            raise ValueError(f"image_id must be a non-empty string, got: {self.image_id}")
-
-        if not isinstance(self.diagnosis, int) or self.diagnosis not in (0, 1, 2, 3, 4):
-            raise ValueError(f"diagnosis must be integer in {{0, 1, 2, 3, 4}}, got: {self.diagnosis}")
-
-        key = self.dataset_key.strip().lower()
-        if key not in COHORT_REGISTRY:
-            raise ValueError(f"dataset_key '{self.dataset_key}' not in registered cohorts: {list(COHORT_REGISTRY.keys())}")
-        self.dataset_key = key
-
-        if "::" not in self.patient_id:
-            raise ValueError(f"patient_id must be namespaced with '::' (e.g. 'aptos::001'), got: {self.patient_id}")
-
-        valid_sides = {"left", "right", "unknown"}
-        self.side = self.side.strip().lower()
-        if self.side not in valid_sides:
-            raise ValueError(f"side must be one of {valid_sides}, got: {self.side}")
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Converts record to dictionary."""
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "MasterFundusRecord":
-        """Constructs record from dictionary."""
-        return cls(
-            image_id=str(data["image_id"]),
-            diagnosis=int(data["diagnosis"]),
-            dataset_name=str(data["dataset_name"]),
-            dataset_key=str(data["dataset_key"]),
-            raw_full_path=str(data["raw_full_path"]),
-            native_path=str(data["native_path"]),
-            patient_id=str(data["patient_id"]),
-            side=str(data.get("side", "unknown")),
-            original_image_id=str(data["original_image_id"]) if data.get("original_image_id") is not None else None,
-        )
-
-
-def records_to_dataframe(records: List[MasterFundusRecord]) -> pd.DataFrame:
-    """Converts a list of MasterFundusRecord instances to a structured pandas DataFrame."""
-    return pd.DataFrame([r.to_dict() for r in records])
-
-
-def dataframe_to_records(df: pd.DataFrame) -> List[MasterFundusRecord]:
-    """Converts a pandas DataFrame back into a list of validated MasterFundusRecord objects."""
-    records = []
-    for _, row in df.iterrows():
-        records.append(MasterFundusRecord.from_dict(row.to_dict()))
-    return records
-
-
-def validate_records(records: Union[List[MasterFundusRecord], pd.DataFrame]) -> bool:
-    """Validates that all records comply with the MasterFundusRecord schema.
-
-    Returns:
-        True if all records are valid.
-
-    Raises:
-        ValueError if any record is invalid.
-    """
-    if isinstance(records, pd.DataFrame):
-        recs = dataframe_to_records(records)
-    else:
-        recs = records
-
-    for rec in recs:
-        if not isinstance(rec, MasterFundusRecord):
-            raise ValueError(f"Expected MasterFundusRecord, got {type(rec)}")
-    return True
-
-# %% [markdown]
-# ### Module `data.patches`
-
-# %%
-"""Sliding-window patch extraction and foreground anchor caching for local MIL."""
-
-from pathlib import Path
-from typing import List, Optional, Tuple, Union
-
-import numpy as np
-import torch
-
-
-def compute_valid_anchors(
-    img_shape: Tuple[int, int],
-    fov_mask: np.ndarray,
-    patch_size: int = 128,
-    stride: int = 96,
-    fov_thresh: float = 0.5,
-) -> np.ndarray:
-    """Calculates 2D top-left coordinate anchors [y0, x0] meeting the FOV threshold.
-
-    Args:
-        img_shape: (H, W) or (H, W, C) of source image.
-        fov_mask: Boolean/binary mask of shape (H, W).
-        patch_size: Square patch side length (p).
-        stride: Step size between consecutive sliding window steps.
-        fov_thresh: Minimum fraction of pixels within the FOV mask (default: 0.5).
-
-    Returns:
-        (N, 2) numpy array of integer top-left anchor coordinates [y0, x0].
-    """
-    h, w = img_shape[:2]
-    p = patch_size
-
-    if np.any(fov_mask):
-        coords = np.argwhere(fov_mask)
-        y_min, x_min = coords.min(axis=0)
-        y_max, x_max = coords.max(axis=0)
-    else:
-        y_min, x_min, y_max, x_max = 0, 0, h, w
-
-    content_h = max(1, y_max - y_min)
-    content_w = max(1, x_max - x_min)
-
-    def get_coords(curr_stride: int) -> List[List[int]]:
-        s = max(1, curr_stride)
-        y_starts = list(range(y_min, y_min + content_h - p + 1, s)) if content_h > p else [y_min]
-        x_starts = list(range(x_min, x_min + content_w - p + 1, s)) if content_w > p else [x_min]
-
-        if content_h > p and (y_min + content_h - p) not in y_starts:
-            y_starts.append(y_min + content_h - p)
-        if content_w > p and (x_min + content_w - p) not in x_starts:
-            x_starts.append(x_min + content_w - p)
-
-        valid_list = []
-        for y0 in y_starts:
-            for x0 in x_starts:
-                y1, x1 = min(y0 + p, h), min(x0 + p, w)
-                mask_patch = fov_mask[y0:y1, x0:x1]
-                fov_ratio = float(mask_patch.mean()) if mask_patch.size > 0 else 0.0
-                if fov_ratio >= fov_thresh:
-                    valid_list.append([y0, x0])
-        return valid_list
-
-    anchors = get_coords(stride)
-    if len(anchors) < 32 and stride > 48 and min(content_h, content_w) > p:
-        dense_anchors = get_coords(48)
-        if len(dense_anchors) > len(anchors):
-            anchors = dense_anchors
-
-    if len(anchors) == 0:
-        cy = max(0, y_min + content_h // 2 - p // 2)
-        cx = max(0, x_min + content_w // 2 - p // 2)
-        anchors = [[cy, cx]]
-
-    return np.array(anchors, dtype=np.int32)
-
-
-def extract_mil_patches_sliding(
-    img_np: np.ndarray,
-    fov_mask: Optional[np.ndarray] = None,
-    patch_size: int = 128,
-    stride: int = 96,
-    fov_thresh: float = 0.5,
-    mode: str = "train",
-    num_sample: Union[int, Tuple[int, int]] = 48,
-    max_patches_eval: int = 256,
-    valid_anchors: Optional[np.ndarray] = None,
-    return_anchors: bool = False,
-) -> Union[torch.Tensor, Tuple[torch.Tensor, np.ndarray]]:
-    """Extracts sliding-window patches from native-resolution fundus images.
-
-    Args:
-        img_np: Input image array of shape (H, W, 3).
-        fov_mask: Optional binary mask of shape (H, W).
-        patch_size: Square patch size (default 128).
-        stride: Sliding stride (default 96).
-        fov_thresh: Minimum foreground ratio.
-        mode: 'train' (random subsample) or 'eval' (deterministic uniform sampling).
-        num_sample: Fixed int or (min, max) tuple of patches to sample in training.
-        max_patches_eval: Upper limit on evaluated patches in evaluation mode.
-        valid_anchors: Pre-cached (N, 2) array of coordinates.
-        return_anchors: If True, also returns the coordinates of selected patches.
-
-    Returns:
-        tensor_patches: Tensor of shape (K, 3, patch_size, patch_size) in uint8 or float32.
-        (optional) selected_coords: (K, 2) numpy array of anchor coordinates.
-    """
-    h, w, _ = img_np.shape
-    p = patch_size
-
-    if mode == "train":
-        if isinstance(num_sample, (tuple, list)):
-            m_target = int(np.random.randint(num_sample[0], num_sample[1] + 1))
-        else:
-            m_target = int(num_sample)
-    else:
-        m_target = max_patches_eval
-
-    # Fast path if pre-computed valid_anchors are provided
-    if valid_anchors is not None and len(valid_anchors) > 0:
-        n_anchors = len(valid_anchors)
-        if mode == "train":
-            if n_anchors < m_target:
-                idx = np.random.choice(n_anchors, size=m_target, replace=True)
-            else:
-                idx = np.random.choice(n_anchors, size=m_target, replace=False)
-            selected_coords = valid_anchors[idx]
-        else:
-            max_eval = min(n_anchors, max_patches_eval)
-            idx = np.linspace(0, n_anchors - 1, max_eval).astype(int)
-            selected_coords = valid_anchors[idx]
-
-        patches = []
-        for y0, x0 in selected_coords:
-            y1, x1 = min(y0 + p, h), min(x0 + p, w)
-            patch = img_np[y0:y1, x0:x1]
-            if patch.shape[0] < p or patch.shape[1] < p:
-                pad_h = max(0, p - patch.shape[0])
-                pad_w = max(0, p - patch.shape[1])
-                patch = np.pad(patch, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
-            patches.append(patch)
-
-        patches_np = np.stack(patches, axis=0)
-        tensor_patches = torch.from_numpy(patches_np).permute(0, 3, 1, 2).contiguous()
-        if return_anchors:
-            return tensor_patches, np.asarray(selected_coords, dtype=np.int32)
-        return tensor_patches
-
-    # On-the-fly calculation if no anchors are provided
-    if fov_mask is None:
-        fov_mask = compute_fov_mask(img_np)
-
-    anchors = compute_valid_anchors(
-        img_shape=(h, w),
-        fov_mask=fov_mask,
-        patch_size=patch_size,
-        stride=stride,
-        fov_thresh=fov_thresh,
-    )
-
-    return extract_mil_patches_sliding(
-        img_np=img_np,
-        fov_mask=fov_mask,
-        patch_size=patch_size,
-        stride=stride,
-        fov_thresh=fov_thresh,
-        mode=mode,
-        num_sample=num_sample,
-        max_patches_eval=max_patches_eval,
-        valid_anchors=anchors,
-        return_anchors=return_anchors,
-    )
-
-
-def compute_foreground_ratio(patch_mask: np.ndarray) -> float:
-    """Computes the foreground fraction of a patch mask."""
-    if patch_mask.size == 0:
-        return 0.0
-    return float(np.mean(patch_mask > 0))
-
-
-def filter_foreground_patches(
-    patches: np.ndarray,
-    fov_mask: np.ndarray,
-    anchors: np.ndarray,
-    patch_size: int = 128,
-    min_ratio: float = 0.5,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Filters patches according to their foreground ratio within the FOV mask."""
-    valid_indices = []
-    for i, (y0, x0) in enumerate(anchors):
-        patch_m = fov_mask[y0 : y0 + patch_size, x0 : x0 + patch_size]
-        if compute_foreground_ratio(patch_m) >= min_ratio:
-            valid_indices.append(i)
-    if not valid_indices:
-        return patches, anchors
-    idx = np.array(valid_indices)
-    return patches[idx], anchors[idx]
-
-
-class ForegroundPatchCache:
-    """In-memory or on-disk cache for computed patch anchor coordinates."""
-
-    def __init__(self, cache_dir: Optional[Union[str, Path]] = None) -> None:
-        self.cache_dir = Path(cache_dir) if cache_dir else None
-        if self.cache_dir:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._memory_cache = {}
-
-    def get(self, image_id: str) -> Optional[np.ndarray]:
-        """Retrieves cached anchors for an image ID."""
-        if image_id in self._memory_cache:
-            return self._memory_cache[image_id]
-        if self.cache_dir:
-            p = self.cache_dir / f"{image_id}_anchors.npy"
-            if p.exists():
-                arr = np.load(p)
-                self._memory_cache[image_id] = arr
-                return arr
-        return None
-
-    def set(self, image_id: str, anchors: np.ndarray) -> None:
-        """Stores anchors for an image ID."""
-        self._memory_cache[image_id] = anchors
-        if self.cache_dir:
-            p = self.cache_dir / f"{image_id}_anchors.npy"
-            np.save(p, anchors)
-
-# %% [markdown]
-# ### Module `data.preprocessing`
-
-# %%
-"""Fundus image preprocessing: circular ROI cropping and green channel enhancement."""
-
-from pathlib import Path
-from typing import Optional, Tuple, Union
-
-import cv2
-import numpy as np
-
-
-def crop_fundus_roi(
-    img: np.ndarray,
-    tolerance: int = 7,
-) -> np.ndarray:
-    """Automatically removes non-diagnostic black borders surrounding the retinal aperture.
-
-    Args:
-        img: Input image array in BGR or RGB format (H, W, 3) or grayscale (H, W).
-        tolerance: Pixel intensity threshold below which pixels are treated as black background.
-
-    Returns:
-        Cropped image array bounded tightly around the retinal area.
-    """
-    if img is None or img.size == 0:
-        return img
-
-    if img.ndim == 3:
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    else:
-        gray = img
-
-    mask = gray > tolerance
-    if not np.any(mask):
-        return img
-
-    row_mask = np.any(mask, axis=1)
-    col_mask = np.any(mask, axis=0)
-    ymin, ymax = np.where(row_mask)[0][[0, -1]]
-    xmin, xmax = np.where(col_mask)[0][[0, -1]]
-
-    cropped = img[ymin : ymax + 1, xmin : xmax + 1]
-    return cropped if cropped.size > 0 else img
-
-
-def extract_green_channel(
-    img: np.ndarray,
-    as_three_channel: bool = False,
-) -> np.ndarray:
-    """Extracts the green channel (index 1 in RGB) offering highest vascular/lesion contrast.
-
-    Args:
-        img: Image array of shape (H, W, 3).
-        as_three_channel: If True, replicates green channel across all 3 channels.
-
-    Returns:
-        Green channel array (H, W) or (H, W, 3).
-    """
-    if img is None or img.ndim != 3:
-        return img
-
-    green = img[:, :, 1]
-    if as_three_channel:
-        return np.stack([green, green, green], axis=-1)
-    return green
-
-
-def apply_green_channel_ablation(
-    img_rgb: np.ndarray,
-    ablation_mode: str = "ben_graham_green",
-) -> np.ndarray:
-    """Applies fundus image preprocessing ablations centered on the green channel.
-
-    Modes:
-        - 'ben_graham_green': Gaussian background subtraction on bilateral-denoised green channel.
-        - 'clahe_green': Contrast Limited Adaptive Histogram Equalization.
-        - 'raw_green' (or fallback): Replicates raw green channel across 3 channels.
-
-    Args:
-        img_rgb: Input RGB image array of shape (H, W, 3).
-        ablation_mode: 'ben_graham_green', 'clahe_green', or 'raw_green'.
-
-    Returns:
-        Processed 3-channel RGB image array of shape (H, W, 3).
-    """
-    bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
-    denoised = cv2.bilateralFilter(bgr, d=9, sigmaColor=75, sigmaSpace=75)
-    b, g, r = cv2.split(denoised)
-
-    if ablation_mode == "ben_graham_green":
-        blurred = cv2.GaussianBlur(g, (0, 0), 30)
-        adjusted = cv2.addWeighted(g, 4, blurred, -4, 128)
-        processed = cv2.merge([adjusted, adjusted, adjusted])
-    elif ablation_mode == "clahe_green":
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        enhanced_g = clahe.apply(g)
-        processed = cv2.merge([enhanced_g, enhanced_g, enhanced_g])
-    else:
-        processed = cv2.merge([g, g, g])
-
-    return cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
-
-
-def apply_ben_graham_enhancement(img_rgb: np.ndarray, sigma: int = 30) -> np.ndarray:
-    """Applies classic Ben Graham Gaussian subtraction on RGB or green channel."""
-    return apply_green_channel_ablation(img_rgb, ablation_mode="ben_graham_green")
-
-
-def apply_clahe(img: np.ndarray, clip_limit: float = 2.0, tile_grid_size: Tuple[int, int] = (8, 8)) -> np.ndarray:
-    """Applies Contrast Limited Adaptive Histogram Equalization."""
-    if img.ndim == 2:
-        clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
-        return clahe.apply(img)
-    return apply_green_channel_ablation(img, ablation_mode="clahe_green")
-
-# %% [markdown]
-# ### Module `data.transforms`
-
-# %%
-"""Augmentation and transformation pipelines for global and local patch streams."""
-
-from typing import Optional, Tuple
-
-import albumentations as A
-import cv2
-import numpy as np
-
-
-def get_global_augmentations(img_size: int = 512, is_train: bool = True) -> A.Compose:
-    """Constructs the Albumentations transformation pipeline for the Global Context branch.
-
-    Args:
-        img_size: Target spatial resolution (width and height) in pixels.
-        is_train: If True, applies randomized spatial and photometric augmentations;
-            otherwise, applies deterministic bilinear resize only.
-
-    Returns:
-        Albumentations Compose transform pipeline.
-    """
-    if is_train:
-        return A.Compose(
-            [
-                A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
-                A.HorizontalFlip(p=0.5),
-                A.VerticalFlip(p=0.5),
-                A.RandomRotate90(p=0.5),
-                A.Affine(
-                    scale=(0.9, 1.1),
-                    translate_percent=(-0.05, 0.05),
-                    rotate=(-30, 30),
-                    p=0.5,
-                    border_mode=cv2.BORDER_CONSTANT,
-                ),
-                A.RandomBrightnessContrast(
-                    brightness_limit=0.10,
-                    contrast_limit=0.10,
-                    p=0.5,
-                ),
-            ]
-        )
-
-    return A.Compose(
-        [
-            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
-        ]
-    )
-
-
-def get_patch_augmentations(patch_size: int = 128, is_train: bool = True) -> Optional[A.Compose]:
-    """Constructs patch-level augmentations preserving micro-lesion morphological details."""
-    if not is_train:
-        return None
-
-    return A.Compose(
-        [
-            A.HorizontalFlip(p=0.5),
-            A.VerticalFlip(p=0.5),
-            A.RandomRotate90(p=0.5),
-        ]
-    )
-
-
-def get_eval_transforms(img_size: int = 512) -> A.Compose:
-    """Returns deterministic evaluation transforms for global image."""
-    return get_global_augmentations(img_size=img_size, is_train=False)
-
-
-class Denormalize:
-    """Inverts ImageNet normalization for visualization."""
-
-    def __init__(
-        self,
-        mean: Tuple[float, float, float] = (0.485, 0.456, 0.406),
-        std: Tuple[float, float, float] = (0.229, 0.224, 0.225),
+"""Machine-readable experiment registry and expanded job matrix builder (unique jobs & reuse map)."""
+
+
+def build_expanded_job_matrix(
+    include_fallback: bool = False,
+    seeds: Sequence[int] = (0, 1, 2),
+    confirm_seeds: Optional[Sequence[int]] = None,
+) -> pd.DataFrame:
+    """Enumerate every unique training/evaluation job with explicit reuse links and priority tier."""
+    rows: List[Dict[str, Any]] = []
+    confirm_seed_list = tuple(confirm_seeds) if confirm_seeds is not None else tuple(seeds)
+
+    def _add_lodo_jobs(
+        experiment: str,
+        config_id: str,
+        priority: str,
+        arch_tier: str,
+        head_type: str,
+        objective_id: str,
+        clm_link: str,
+        reuses_config_id: str = "",
+        status: str = STATUS_PLANNED,
+        job_seeds: Optional[Sequence[int]] = None,
     ) -> None:
-        self.mean = np.array(mean, dtype=np.float32)
-        self.std = np.array(std, dtype=np.float32)
+        use_seeds = tuple(job_seeds) if job_seeds is not None else tuple(seeds)
+        for fold_id, cohort in enumerate(COHORT_ORDER):
+            for seed in use_seeds:
+                rows.append(
+                    {
+                        "job_id": f"{config_id}__f{fold_id}_{cohort}__s{seed}",
+                        "experiment": experiment,
+                        "config_id": config_id,
+                        "priority": priority,
+                        "architecture_tier": arch_tier,
+                        "head_type": head_type,
+                        "objective_id": objective_id,
+                        "clm_link": clm_link,
+                        "fold_id": fold_id,
+                        "cohort": cohort,
+                        "seed_train": int(seed),
+                        "reuses_config_id": reuses_config_id,
+                        "is_unique_training_job": (reuses_config_id == ""),
+                        "compute_type": "gpu_train",
+                        "status": status,
+                    }
+                )
 
-    def __call__(self, tensor_or_img: np.ndarray) -> np.ndarray:
-        """Denormalizes an image array from [-mean/std] back to [0, 255]."""
-        img = tensor_or_img * self.std + self.mean
-        img = np.clip(img * 255.0, 0, 255).astype(np.uint8)
-        return img
-
-
-class DualBranchTransform:
-    """Applies combined global and patch branch transformations."""
-
-    def __init__(self, global_size: int = 512, patch_size: int = 128, is_train: bool = True) -> None:
-        self.global_transform = get_global_augmentations(img_size=global_size, is_train=is_train)
-        self.patch_transform = get_patch_augmentations(patch_size=patch_size, is_train=is_train)
-
-    def transform_global(self, img: np.ndarray) -> np.ndarray:
-        return self.global_transform(image=img)["image"]
-
-    def transform_patch(self, patch: np.ndarray) -> np.ndarray:
-        if self.patch_transform is not None:
-            return self.patch_transform(image=patch)["image"]
-        return patch
-
-# %% [markdown]
-# ### Module `utils.logging`
-
-# %%
-"""Structured logging utilities for research experiments."""
-
-import logging
-import sys
-from pathlib import Path
-from typing import Optional
-
-
-def get_logger(name: str = "dr_eval", log_file: Optional[Path] = None, level: int = logging.INFO) -> logging.Logger:
-    """Return a configured logger printing to stdout and optionally to a log file.
-
-    Args:
-        name: Name of the logger.
-        log_file: Optional path to write log output.
-        level: Logging level (e.g., logging.INFO).
-    """
-    logger = logging.getLogger(name)
-    logger.setLevel(level)
-
-    # Avoid duplicate handlers if already configured
-    if logger.handlers:
-        return logger
-
-    formatter = logging.Formatter(
-        "[%(asctime)s] [%(levelname)s] [%(name)s]: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(level)
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
-
-    if log_file:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(str(log_file), mode="a", encoding="utf-8")
-        file_handler.setLevel(level)
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
-
-    return logger
-
-# %% [markdown]
-# ### Module `data.datasets`
-
-# %%
-"""PyTorch Dataset implementations for dual-branch multi-scale diabetic retinopathy models."""
-
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
-
-import cv2
-import numpy as np
-import pandas as pd
-import torch
-from PIL import Image
-from torch.utils.data import Dataset
-
-
-logger = get_logger(__name__)
-
-
-class FundusDualBranchDataset(Dataset):
-    """PyTorch Dataset serving the multi-scale dual-branch architecture.
-
-    Features:
-        - Stream 1: Global Context whole-image resized to img_size x img_size with spatial/photometric augmentations.
-        - Stream 2: Native-resolution sliding-window patches extracted around valid retinal FOV anchors.
-        - Fast in-memory list-of-dict records for O(1) indexing.
-        - High-throughput uint8 tensor return to minimize IPC Shared Memory bandwidth.
-    """
-
-    def __init__(
-        self,
-        records: Union[List[MasterFundusRecord], pd.DataFrame, str, Path],
-        img_size: int = 512,
-        patch_size: int = 128,
-        stride: int = 96,
-        split: str = "train",
-        ablation_mode: str = "ben_graham_green",
-        cache_dir: Optional[str] = None,
-        num_patches_train: int = 64,
-        max_patches_eval: int = 256,
-    ) -> None:
-        super().__init__()
-        self.img_size = img_size
-        self.patch_size = patch_size
-        self.stride = stride
-        self.split = split
-        self.is_train = split.lower() == "train"
-        self.ablation_mode = ablation_mode
-        self.cache_dir = cache_dir
-        self.num_patches_train = num_patches_train
-        self.max_patches_eval = max_patches_eval
-
-        # Normalize records into a list of dictionaries
-        if isinstance(records, (str, Path)):
-            p = Path(records)
-            if not p.exists():
-                raise FileNotFoundError(f"Metadata file not found: {p}")
-            df = pd.read_csv(p)
-            self.records = df.to_dict("records")
-        elif isinstance(records, pd.DataFrame):
-            self.records = records.to_dict("records")
-        elif isinstance(records, list):
-            self.records = [r.to_dict() if hasattr(r, "to_dict") else r for r in records]
-        else:
-            raise TypeError(f"Unsupported records type: {type(records)}")
-
-        self.global_transform = get_global_augmentations(img_size=img_size, is_train=self.is_train)
-
-    def __len__(self) -> int:
-        return len(self.records)
-
-    def __getitem__(self, idx: int) -> Dict[str, Any]:
-        row = self.records[idx]
-        label = int(row.get("diagnosis", 0))
-        image_id = str(row.get("image_id", idx))
-        patient_id = str(row.get("patient_id", f"unknown::{image_id}"))
-        dataset_key = str(row.get("dataset_key", "default"))
-
-        # Resolve image filepath
-        img_path = str(row.get("native_path", row.get("raw_full_path", "")))
-
-        # Load image via OpenCV
-        img_rgb = None
-        if img_path and Path(img_path).exists():
-            bgr = cv2.imread(img_path)
-            if bgr is not None:
-                img_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-
-        if img_rgb is None:
-            raise FileNotFoundError(f"Cannot decode fundus image {image_id}: {img_path}")
-
-        # 1. Morphological FOV mask on RAW image
-        fov_mask = compute_fov_mask(img_rgb)
-
-        # 2. Green channel enhancement / Ben Graham normalization
-        processed_rgb = apply_green_channel_ablation(img_rgb, ablation_mode=self.ablation_mode)
-
-        # 3. Stream 1: Global Context (Resize + Augmentations)
-        augmented = self.global_transform(image=processed_rgb)
-        global_u8 = augmented["image"] if isinstance(augmented, dict) else augmented
-        global_tensor = torch.from_numpy(global_u8).permute(2, 0, 1).contiguous()
-
-        # 4. Stream 2: Local MIL Patches
-        patches_tensor, selected_anchors = extract_mil_patches_sliding(
-            img_np=processed_rgb,
-            fov_mask=fov_mask,
-            patch_size=self.patch_size,
-            stride=self.stride,
-            mode=self.split,
-            num_sample=self.num_patches_train,
-            max_patches_eval=self.max_patches_eval,
-            return_anchors=True,
+    # Pilots (smallest natural source_train fold 4 eyepacs, largest fold 1 idrid)
+    for fid, c in [(4, "eyepacs"), (1, "idrid")]:
+        rows.append(
+            {
+                "job_id": f"PILOT__{c}__s0",
+                "experiment": "PILOT",
+                "config_id": "E2_D_clm_cloglog_nll_qwk",
+                "priority": "mandatory_preflight",
+                "architecture_tier": "primary_dual_branch",
+                "head_type": "clm",
+                "objective_id": "clm_nll_qwk",
+                "clm_link": "cloglog",
+                "fold_id": fid,
+                "cohort": c,
+                "seed_train": 0,
+                "reuses_config_id": "",
+                "is_unique_training_job": False,
+                "compute_type": "gpu_profile",
+                "status": STATUS_PLANNED,
+            }
         )
 
-        k_patches = patches_tensor.shape[0]
-        patch_mask = torch.ones(k_patches, dtype=torch.bool)
+    # E2 Mandatory 2x2 factorial (4 x 6 x 3 = 72 unique runs)
+    _add_lodo_jobs("E2", "E2_A_softmax_ce", "mandatory", "primary_dual_branch", "softmax", "softmax_ce", "none")
+    _add_lodo_jobs("E2", "E2_B_softmax_ce_qwk", "mandatory", "primary_dual_branch", "softmax", "softmax_ce_qwk", "none")
+    _add_lodo_jobs("E2", "E2_C_clm_cloglog_nll", "mandatory", "primary_dual_branch", "clm", "clm_nll", "cloglog")
+    _add_lodo_jobs("E2", "E2_D_clm_cloglog_nll_qwk", "mandatory", "primary_dual_branch", "clm", "clm_nll_qwk", "cloglog")
 
-        return {
-            "global_img": global_tensor,
-            "local_patches": patches_tensor,
-            "patch_mask": patch_mask,
-            "patch_coords": torch.from_numpy(selected_anchors),
-            "label": torch.tensor(label, dtype=torch.long),
-            "image_id": image_id,
-            "patient_id": patient_id,
-            "dataset_key": dataset_key,
-        }
+    # E2b Recommended Link Ablation (+18 unique runs; D reused)
+    _add_lodo_jobs("E2b", "E2b_clm_logit_nll_qwk", "recommended", "primary_dual_branch", "clm", "clm_nll_qwk", "logit")
+
+    # E4 Mandatory Imbalance Baselines (+36 unique runs; A reused)
+    _add_lodo_jobs("E4", "E4_cui_cb_ce", "mandatory", "primary_dual_branch", "softmax", "cui_cb_ce", "none")
+    _add_lodo_jobs("E4", "E4_menon_logit_adj_ce", "mandatory", "primary_dual_branch", "softmax", "menon_logit_adj_ce", "none")
+
+    # E4 Optional Supplementary comparators (disabled by default; exp_mse quarantined as BLOCKED_BY_REFERENCE)
+    _add_lodo_jobs("E4_supp", "E4_galdran_csr_ce", "recommended_optional", "primary_dual_branch", "softmax", "galdran_cost_sensitive_ce", "none")
+
+    if include_fallback:
+        _add_lodo_jobs("E2_fallback", "E2_FB_A_softmax_ce", "fallback", "global_resnet50_v1", "softmax", "softmax_ce", "none")
+        _add_lodo_jobs("E2_fallback", "E2_FB_B_softmax_ce_qwk", "fallback", "global_resnet50_v1", "softmax", "softmax_ce_qwk", "none")
+        _add_lodo_jobs("E2_fallback", "E2_FB_C_clm_cloglog_nll", "fallback", "global_resnet50_v1", "clm", "clm_nll", "cloglog")
+        _add_lodo_jobs("E2_fallback", "E2_FB_D_clm_cloglog_nll_qwk", "fallback", "global_resnet50_v1", "clm", "clm_nll_qwk", "cloglog")
+        _add_lodo_jobs(
+            "E2_fallback_confirm",
+            "E2_FB_CONFIRM_V2",
+            "fallback",
+            "primary_dual_branch",
+            "softmax",
+            "softmax_ce",
+            "none",
+            job_seeds=confirm_seed_list,
+        )
+        _add_lodo_jobs(
+            "E2_fallback_confirm",
+            "E2_FB_CONFIRM_V3",
+            "fallback",
+            "primary_dual_branch",
+            "clm",
+            "clm_nll_qwk",
+            "cloglog",
+            job_seeds=confirm_seed_list,
+        )
+
+    return pd.DataFrame(rows)
+
+
+def audit_historical_seed42_compatibility() -> Dict[str, Any]:
+    """Formal audit proving historical DMIP seed=42 checkpoints cannot substitute for confirmation seeds."""
+    return {
+        "verdict": "INCOMPATIBLE_WITH_CONFIRMATION_SEEDS",
+        "historical_seed": 42,
+        "journal_seeds": [0, 1, 2],
+        "historical_seed42_reusable": False,
+        "mismatches": [
+            {
+                "key": "sampling_policy",
+                "historical_dmip_seed42": "quota_balanced (fold_*_train.csv balanced subsets)",
+                "mlwa_journal_protocol": "natural_source_train (patient-grouped 85/15 natural prevalence)",
+            },
+            {
+                "key": "objective_and_clm_numerics",
+                "historical_dmip_seed42": "legacy CLM clamp(-10, 4) and patched QWK schedule (1.2 -> 0.4)",
+                "mlwa_journal_protocol": "FP32 -expm1(-exp(u)) cloglog and symmetric 15-epoch linear QWK warmup (0.0 -> 0.4)",
+            },
+            {
+                "key": "per_epoch_source_val_and_g0",
+                "historical_dmip_seed42": "missing per-epoch source_val probabilities; P0 replay G0_STATUS=DIAGNOSTIC (118 PASS / 74 DISCREPANCY of 192 checks)",
+                "mlwa_journal_protocol": "per-epoch source_val probabilities saved after every epoch for post-hoc selection studies",
+            },
+            {
+                "key": "architecture_and_shared_init",
+                "historical_dmip_seed42": "legacy fusion_layer attribute without shared initial encoder+fusion SHA-256 across paired cells",
+                "mlwa_journal_protocol": "JournalDualBranchEncoder with identical verified shared encoder+fusion SHA-256 per (fold_id, seed_train)",
+            },
+        ],
+    }
+
+
+def build_workload_scenarios() -> Dict[str, Any]:
+    """Build non-fabricated Scenarios A-D plus separate non-training workload categories."""
+    df_default = build_expanded_job_matrix(include_fallback=True, seeds=(0, 1, 2), confirm_seeds=(0, 1, 2))
+    df_sec73 = build_expanded_job_matrix(include_fallback=True, seeds=(0, 1, 2), confirm_seeds=(0, 1))
+
+    e2_runs = int(len(df_default[df_default["experiment"] == "E2"]))
+    e2b_runs = int(len(df_default[df_default["experiment"] == "E2b"]))
+    e4_mandatory_runs = int(len(df_default[df_default["experiment"] == "E4"]))
+    e4_galdran_runs = int(len(df_default[df_default["config_id"] == "E4_galdran_csr_ce"]))
+    e4_expmse_blocked_runs = 18
+    fb_global_runs = int(len(df_default[df_default["experiment"] == "E2_fallback"]))
+    fb_confirm_2seed_runs = int(len(df_sec73[df_sec73["experiment"] == "E2_fallback_confirm"]))
+    fb_confirm_3seed_runs = int(len(df_default[df_default["experiment"] == "E2_fallback_confirm"]))
+
+    return {
+        "schema": "mlwa_workload_inventory_v1",
+        "benchmark_basis": "NOT_YET_BENCHMARKED_ON_TARGET_GPU",
+        "cost_policy": "NO_FABRICATED_GPU_HOURS_OR_USD",
+        "training_scenarios": {
+            "scenario_a_minimal_core": {
+                "label": "Scenario A — Minimal Core (E2 + E4 Mandatory)",
+                "components": {
+                    "E2_2x2_factorial_primary": e2_runs,
+                    "E4_mandatory_softmax_cui_menon": e4_mandatory_runs,
+                },
+                "reused_runs": {"E2_A_softmax_ce_reused_by_E4": 18},
+                "unique_gpu_training_runs": e2_runs + e4_mandatory_runs,
+                "executable_now_runs": e2_runs + e4_mandatory_runs,
+                "blocked_by_reference_runs": 0,
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "scenario_b_recommended": {
+                "label": "Scenario B — Recommended (E2 + E2b + E4 Mandatory)",
+                "components": {
+                    "E2_2x2_factorial_primary": e2_runs,
+                    "E2b_clm_logit_ablation": e2b_runs,
+                    "E4_mandatory_softmax_cui_menon": e4_mandatory_runs,
+                },
+                "reused_runs": {"E2_A_reused_by_E4": 18, "E2_D_reused_by_E2b": 18},
+                "unique_gpu_training_runs": e2_runs + e2b_runs + e4_mandatory_runs,
+                "executable_now_runs": e2_runs + e2b_runs + e4_mandatory_runs,
+                "blocked_by_reference_runs": 0,
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "scenario_c_extended": {
+                "label": "Scenario C — Extended (Scenario B + Optional Distance-Aware E4 Baselines)",
+                "components": {
+                    "E2_2x2_factorial_primary": e2_runs,
+                    "E2b_clm_logit_ablation": e2b_runs,
+                    "E4_mandatory_softmax_cui_menon": e4_mandatory_runs,
+                    "E4_optional_galdran_csr_ce": e4_galdran_runs,
+                    "E4_optional_exp_mse_BLOCKED_BY_REFERENCE": e4_expmse_blocked_runs,
+                },
+                "unique_gpu_training_runs": e2_runs + e2b_runs + e4_mandatory_runs + e4_galdran_runs + e4_expmse_blocked_runs,
+                "executable_now_runs": e2_runs + e2b_runs + e4_mandatory_runs + e4_galdran_runs,
+                "blocked_by_reference_runs": e4_expmse_blocked_runs,
+                "blocked_note": "Stelter et al. (NLDL 2026) exp_MSE (+18 runs) is BLOCKED_BY_REFERENCE until primary equation/code is verified.",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "scenario_d_fallback": {
+                "label": "Scenario D — Computational Fallback (Global ResNet-50 + Full-Arch Confirmation)",
+                "components": {
+                    "E2_fallback_global_resnet50": fb_global_runs,
+                    "E2_fallback_confirm_2seed_sec73": fb_confirm_2seed_runs,
+                    "E2_fallback_confirm_3seed_plan31": fb_confirm_3seed_runs,
+                },
+                "unique_gpu_training_runs_sec73_2seed": fb_global_runs + fb_confirm_2seed_runs,
+                "unique_gpu_training_runs_plan31_3seed": fb_global_runs + fb_confirm_3seed_runs,
+                "historical_seed42_reusable": False,
+                "historical_seed42_verdict": "INCOMPATIBLE_WITH_CONFIRMATION_SEEDS",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+        },
+        "non_training_categories": {
+            "inference_and_feature_extraction": {
+                "description": "Per-checkpoint target/source_val inference, probability caching, and 512-D latent feature extraction (z.npy) + pooled 5-head replay (PENDING_ASSETS).",
+                "notebooks": ["06_journal_preflight_and_pilot.ipynb", "07..09 (post-train eval)", "10_pooled_heads_completion.ipynb"],
+                "compute_device": "GPU preferred (CPU fallback possible for small caches)",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "head_only_training_e3": {
+                "description": "E3 Bounded Residual Correction (BRC) on frozen 512-D latent z — strictly gated by H3 (currently SKIPPED_GATE_NOT_MET).",
+                "notebooks": ["12_E3_bounded_residual.ipynb"],
+                "compute_device": "CPU or lightweight GPU (cached z.npy)",
+                "gate_status": STATUS_SKIPPED_GATE_NOT_MET,
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "statistical_and_cpu_analyses_e0_e1_e5_reports": {
+                "description": "Journal E0 decoders/CIBD, E1 linear probes + permutation controls, opt-in E5 Saerens EM/BBSE, hierarchical aggregation, bootstrap CIs, and manuscript reports.",
+                "notebooks": [
+                    "11_journal_decoders_and_probes.ipynb",
+                    "13_E5_unlabelled_prior_adaptation.ipynb",
+                    "15_journal_reports.ipynb",
+                ],
+                "compute_device": "CPU-only (no GPU training)",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "conditional_or_gated_e6": {
+                "description": "E6 External Ordinal Generality (gated by G2; currently GATE_ONLY_AWAITING_SCIENTIFIC_SPEC).",
+                "notebooks": ["14_E6_generality.ipynb"],
+                "compute_device": "Conditional (not allocated until G2 opens and external spec approved)",
+                "gate_status": "GATE_ONLY_AWAITING_SCIENTIFIC_SPEC",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+        },
+    }
+
+
+def build_experiment_registry(include_fallback: bool = False) -> Dict[str, Any]:
+    df = build_expanded_job_matrix(include_fallback=include_fallback)
+    summary_counts = {
+        "e2_mandatory_unique_jobs": int(len(df[df["experiment"] == "E2"])),
+        "e2b_recommended_unique_jobs": int(len(df[df["experiment"] == "E2b"])),
+        "e4_mandatory_unique_jobs": int(len(df[df["experiment"] == "E4"])),
+        "e4_supp_optional_jobs": int(len(df[df["experiment"] == "E4_supp"])),
+        "e4_blocked_by_reference_jobs": 18,
+        "pilot_jobs": int(len(df[df["experiment"] == "PILOT"])),
+        "total_mandatory_primary_gpu_jobs": int(len(df[(df["priority"] == "mandatory") & df["is_unique_training_job"]])),
+    }
+    return {
+        "schema": "mlwa_experiment_registry_v1",
+        "counts": summary_counts,
+        "verified_optional_baselines": {
+            "galdran_cost_sensitive_ce": {
+                "status": "VERIFIED_OPT_IN_DISABLED_BY_DEFAULT",
+                "reference": "Galdran et al. (MICCAI 2020, arXiv:2010.00291)",
+                "official_repo": "agaldran/cost_sensitive_loss_classification",
+                "planned_runs": 18,
+                "supports_normalize_cost": True,
+            }
+        },
+        "blocked_optional_baselines": {
+            "exp_mse": {
+                "status": "BLOCKED_BY_REFERENCE",
+                "reference": "Stelter et al. (NLDL 2026, PMLR Vol. 307, pp. 388-414)",
+                "official_repo": "Trustworthy-AI-UU-NKI/Ordinal-DR-Grading (utils/losses.py)",
+                "planned_runs_if_unblocked": 18,
+                "blocked_reason": "Verbatim equation and raw utils/losses.py unavailable offline; secondary summaries conflict.",
+            }
+        },
+        "fallback_audit": audit_historical_seed42_compatibility(),
+        "workload_scenarios": build_workload_scenarios(),
+        "legacy_completed": {
+            "P0_LODO": {"status": STATUS_DIAGNOSTIC_REPLAY, "run_dir": "result/p0_fp32_main_lodo_v1", "seed": 42},
+            "P0_POOLED_5HEADS": {"status": STATUS_PENDING_ASSETS, "reason": "Missing trained 25-epoch checkpoints (local files are epoch=1 smoke)"},
+            "E0_LEGACY": {"status": STATUS_COMPLETE, "run_dir": "result/p0_fp32_main_lodo_v1_e0_resume_v2"},
+            "E1_LEGACY": {"status": STATUS_COMPLETE, "run_dir": "result/p0_fp32_main_lodo_v1_e1_resume_v2"},
+        },
+        "gated_or_opt_in_post_gpu": {
+            "E3_BRC": {"status": STATUS_SKIPPED_GATE_NOT_MET, "reason": "Legacy E1 s_v3 (0.5409) > z_v3 (0.5109); awaits journal E1 multi-seed check."},
+            "E5_PRIOR_ADAPTATION": {"status": "OPT_IN_CPU", "flag": "--enable-e5"},
+            "E6_GENERALITY": {"status": STATUS_SKIPPED_GATE_NOT_MET, "flag": "--enable-e6"},
+        },
+    }
+
+
+def write_registry_artifacts(docs_dir: Path) -> Tuple[Path, Path]:
+    docs_dir = Path(docs_dir)
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    reg = build_experiment_registry(include_fallback=False)
+    reg_path = docs_dir / "experiment_registry.json"
+    reg_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    jm = build_expanded_job_matrix(include_fallback=True)
+    jm_path = docs_dir / "job_matrix.csv"
+    jm.to_csv(jm_path, index=False)
+    return reg_path, jm_path
 
 # %% [markdown]
-# ### Module `experiments.mlwa.data_contract`
+# ### Embedded `experiments.mlwa.data_contract`
 
 # %%
 """Data, manifest, image-identity, archive staging, P0 cache, and prediction schema contracts."""
-
-
-import hashlib
-import json
-import os
-import shutil
-import zipfile
-from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from uuid import uuid4
-
-import cv2
-import numpy as np
-import pandas as pd
-from tqdm.auto import tqdm
 
 
 CANONICAL_MANIFEST_FILENAMES: Tuple[str, ...] = tuple(
@@ -4453,19 +2714,1616 @@ def save_feature_bundle(
     return manifest
 
 # %% [markdown]
-# ### Module `experiments.mlwa.evaluator`
+# ### Embedded `models.fusion`
+
+# %%
+"""Multi-scale dual-branch feature fusion module.
+
+Combines high-level global context representations (e.g., from ResNet-50)
+with fine-grained local lesion features (e.g., from EfficientNet-B0 MIL)
+using a robust projection MLP with LayerNorm to prevent batch-size-1 instability.
+"""
+
+
+class DualBranchFusion(nn.Module):
+    """Fuses global context and local lesion bag representations into a shared latent space.
+
+    Architecture:
+        [f_global, f_local] -> Linear(in_dim, fusion_dim) -> LayerNorm -> Mish
+        -> Dropout(p) -> Linear(fusion_dim, fusion_dim) -> LayerNorm
+
+    LayerNorm is used instead of BatchNorm to ensure numerical stability even
+    when the batch size is 1 (e.g. at the end of a dataset or during inference).
+    """
+
+    def __init__(
+        self,
+        global_dim: int = 4096,
+        local_dim: int = 2560,
+        fusion_dim: int = 512,
+        use_local_branch: bool = True,
+        dropout_rate: float = 0.3,
+    ) -> None:
+        super().__init__()
+        self.global_dim = global_dim
+        self.local_dim = local_dim
+        self.fusion_dim = fusion_dim
+        self.use_local_branch = use_local_branch
+
+        combined_dim = global_dim + local_dim if use_local_branch else global_dim
+
+        self.projection = nn.Sequential(
+            nn.Linear(combined_dim, fusion_dim),
+            nn.LayerNorm(fusion_dim),
+            nn.Mish(inplace=True),
+            nn.Dropout(p=dropout_rate),
+            nn.Linear(fusion_dim, fusion_dim),
+            nn.LayerNorm(fusion_dim),
+        )
+
+    def forward(
+        self,
+        f_global: torch.Tensor,
+        f_local: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Projects and fuses features from global and local branches.
+
+        Args:
+            f_global: Tensor of shape (B, global_dim).
+            f_local: Optional tensor of shape (B, local_dim). Required if
+                use_local_branch is True.
+
+        Returns:
+            Latent representation tensor of shape (B, fusion_dim).
+        """
+        if self.use_local_branch and f_local is not None:
+            f_fused = torch.cat([f_global, f_local], dim=1)
+        else:
+            f_fused = f_global
+
+        return self.projection(f_fused)
+
+# %% [markdown]
+# ### Embedded `losses.qwk`
+
+# %%
+"""Differentiable approximation of Quadratic Weighted Kappa (QWK) Loss.
+
+Computes continuous soft confusion matrices to directly optimize clinical
+ordinal agreement:
+    QWK = 1 - (sum(W * O) / sum(W * E))
+    Loss = sum(W * O) / (sum(W * E) + eps)
+"""
+
+
+class ContinuousQWKLoss(nn.Module):
+    """Differentiable approximation of Quadratic Weighted Kappa (QWK) Loss.
+
+    Minimizing (sum(W * O) / sum(W * E)) directly maximizes Cohen's quadratic
+    weighted kappa agreement between soft predicted distributions and targets.
+    """
+
+    def __init__(self, num_classes: int = 5, eps: float = 1e-7) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+        self.eps = eps
+
+        # Quadratic penalty matrix: W_ij = (i - j)^2 / (C - 1)^2
+        w = torch.zeros((num_classes, num_classes), dtype=torch.float32)
+        for i in range(num_classes):
+            for j in range(num_classes):
+                w[i, j] = ((i - j) ** 2) / ((num_classes - 1) ** 2)
+
+        self.register_buffer("W", w)
+
+    def forward(
+        self,
+        pred_probs: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """Forward computation of differentiable QWK loss.
+
+        Args:
+            pred_probs: Continuous class probabilities (B, num_classes).
+            targets: Integer class indices (B,) or one-hot distributions (B, num_classes).
+
+        Returns:
+            Scalar differentiable loss tensor.
+        """
+        device = pred_probs.device
+        n = pred_probs.size(0)
+        if n == 0:
+            return torch.tensor(0.0, device=device, requires_grad=True)
+
+        if targets.ndim == 1:
+            y_one_hot = F.one_hot(targets, num_classes=self.num_classes).float()
+        else:
+            y_one_hot = targets.float()
+
+        # Normalize predicted probabilities to simplex
+        pred_probs = pred_probs / (pred_probs.sum(dim=1, keepdim=True) + self.eps)
+
+        # Soft observed confusion matrix: O = (P^T * Y) / N
+        observed = torch.matmul(pred_probs.t(), y_one_hot) / (n + self.eps)
+
+        # Expected confusion matrix under chance: E = hist_pred^T * hist_true
+        hist_pred = pred_probs.sum(dim=0, keepdim=True) / (n + self.eps)
+        hist_true = y_one_hot.sum(dim=0, keepdim=True) / (n + self.eps)
+        expected = torch.matmul(hist_pred.t(), hist_true)
+
+        penalty = self.W.to(device)
+        num = torch.sum(penalty * observed)
+        den = torch.sum(penalty * expected) + self.eps
+
+        return num / den
+
+# %% [markdown]
+# ### Embedded `models.heads.clm`
+
+# %%
+"""Cumulative Link Model (CLM) ordinal head with complementary log-log link.
+
+Mathematical Formulation:
+    - Latent Severity Score: s(x) = W^T x
+    - Strictly Monotonic Cutpoints: theta_1 < theta_2 < theta_3 < theta_4 parameterized
+      via softplus increments: theta_k = theta_{k-1} + softplus(alpha_k) + 1e-4
+    - Complementary Log-Log (clog-log) link: F(z) = 1 - exp(-exp(z))
+    - Cumulative Probability: P(Y <= k) = 1 - exp(-exp(theta_k - s(x)))
+    - Rank Probability: P(Y > k) = 1 - P(Y <= k)
+    - Interval Probability: P(Y = k) = P(Y <= k) - P(Y <= k-1)
+    - Loss: Negative Log-Likelihood (NLL) + lambda * Continuous_QWK_Loss
+"""
+
+
+class CumulativeLinkModelQWKHead(nn.Module):
+    """Cumulative Link Model (CLM) head with softplus cutpoints and clog-log link.
+    
+    Guarantees strict numerical stability under bfloat16/float16 mixed precision by executing
+    monotonic cutpoints, clog-log link calculations, and NLL losses in full FP32.
+    """
+
+    def __init__(
+        self,
+        in_features: int = 512,
+        num_classes: int = 5,
+        qwk_weight: float = 0.4,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.num_cutpoints = num_classes - 1
+        self.target_qwk_weight = qwk_weight
+        self.current_qwk_weight = qwk_weight
+
+        self.score_fc = nn.Linear(in_features, 1, bias=False)
+        nn.init.zeros_(self.score_fc.weight)
+
+        self.first_cutpoint = nn.Parameter(torch.tensor(-1.5))
+        self.cutpoint_increments = nn.Parameter(torch.ones(self.num_cutpoints - 1) * -0.5)
+
+        self.qwk_loss = ContinuousQWKLoss(num_classes=num_classes)
+
+    def set_qwk_weight(self, weight: float) -> None:
+        """Dynamically updates the lambda weight for continuous QWK loss during warmup."""
+        self.current_qwk_weight = float(weight)
+
+    def _get_monotonic_cutpoints(self) -> torch.Tensor:
+        """Constructs strictly monotonic cutpoints using softplus increments."""
+        increments = F.softplus(self.cutpoint_increments) + 1e-4
+        cutpoints = [self.first_cutpoint]
+        for i in range(len(increments)):
+            cutpoints.append(cutpoints[-1] + increments[i])
+        return torch.stack(cutpoints)
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Forward pass computing severity scores, cumulative probabilities, and predictions."""
+        device_type = "cuda" if x.is_cuda else "cpu"
+        with torch.amp.autocast(device_type, enabled=False):
+            x_f32 = x.float()
+            b = x_f32.size(0)
+            severity_score = self.score_fc(x_f32).squeeze(1)  # (B,)
+            cutpoints = self._get_monotonic_cutpoints()       # (4,)
+
+            z = cutpoints.unsqueeze(0) - severity_score.unsqueeze(1)  # (B, 4)
+            z_safe = torch.clamp(z, min=-15.0, max=15.0)
+
+            # S(z) = exp(-exp(z)), P(Y <= k) = 1 - S(z)
+            surv = torch.exp(-torch.exp(z_safe))
+            cum_probs = 1.0 - surv
+            rank_probs = surv
+
+            probs = torch.zeros(b, self.num_classes, device=x.device, dtype=torch.float32)
+            probs[:, 0] = cum_probs[:, 0]
+            for k in range(1, self.num_cutpoints):
+                probs[:, k] = F.relu(cum_probs[:, k] - cum_probs[:, k - 1])
+            probs[:, -1] = F.relu(1.0 - cum_probs[:, -1])
+
+            probs_sum = probs.sum(dim=1, keepdim=True)
+            probs = torch.where(probs_sum > 0, probs / probs_sum, torch.full_like(probs, 1.0 / self.num_classes))
+
+            class_indices = torch.arange(self.num_classes, device=x.device, dtype=torch.float32)
+            expected_grade = torch.sum(probs * class_indices, dim=1)
+            preds = torch.round(expected_grade).clamp(0, self.num_classes - 1).long()
+
+        return {
+            "severity_score": severity_score,
+            "latent_score": severity_score,
+            "cutpoints": cutpoints,
+            "thetas": cutpoints,
+            "cum_probs": cum_probs,
+            "rank_probs": rank_probs,
+            "probs": probs,
+            "expected_grade": expected_grade,
+            "preds": preds,
+        }
+
+    def loss_fn(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: torch.Tensor,
+        class_weights: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Computes hybrid loss: NLL + lambda * Continuous_QWK."""
+        probs = outputs["probs"].float()
+        b = targets.size(0)
+        eps = 1e-12
+
+        target_probs = probs[torch.arange(b, device=targets.device), targets]
+        nll_loss = -torch.log(torch.clamp(target_probs, min=eps))
+
+        if class_weights is not None:
+            weights_per_sample = class_weights[targets].float()
+            nll_loss = (nll_loss * weights_per_sample).mean()
+        else:
+            nll_loss = nll_loss.mean()
+
+        qwk = self.qwk_loss(probs, targets)
+        return nll_loss + self.current_qwk_weight * qwk
+
+# %% [markdown]
+# ### Embedded `losses.ordinal`
+
+# %%
+"""Ordinal classification and ranking loss functions.
+
+Includes:
+- CORAL loss: Multi-task binary cross-entropy across rank indicators.
+- CORN loss: Conditional subset binary cross-entropy across forward transitions.
+- Ordinal NLL loss: Negative log-likelihood over reconstructed categorical probabilities.
+"""
+
+
+def coral_loss(
+    rank_logits: torch.Tensor,
+    targets: torch.Tensor,
+    num_thresholds: int = 4,
+) -> torch.Tensor:
+    """Computes binary cross-entropy loss for Consistent Rank Logits (CORAL).
+
+    Args:
+        rank_logits: Tensor of shape (B, num_thresholds).
+        targets: Integer target tensor of shape (B,).
+        num_thresholds: Number of binary cutpoints (num_classes - 1).
+
+    Returns:
+        Scalar binary cross-entropy loss.
+    """
+    batch_size = targets.size(0)
+    device = targets.device
+
+    binary_targets = torch.zeros(batch_size, num_thresholds, device=device)
+    for k in range(num_thresholds):
+        binary_targets[:, k] = (targets > k).float()
+
+    return F.binary_cross_entropy_with_logits(rank_logits, binary_targets, reduction="mean")
+
+
+def corn_loss(
+    cond_logits: torch.Tensor,
+    targets: torch.Tensor,
+    num_thresholds: int = 4,
+) -> torch.Tensor:
+    """Computes conditional binary cross-entropy loss for CORN.
+
+    Each sub-task k only considers samples where target >= k.
+
+    Args:
+        cond_logits: Tensor of shape (B, num_thresholds).
+        targets: Integer target tensor of shape (B,).
+        num_thresholds: Number of conditional tasks (num_classes - 1).
+
+    Returns:
+        Scalar conditional binary cross-entropy loss.
+    """
+    loss = torch.tensor(0.0, device=targets.device)
+    valid_tasks = 0
+
+    for k in range(num_thresholds):
+        mask = targets >= k
+        if mask.sum() > 0:
+            subset_logits = cond_logits[mask, k]
+            subset_targets = (targets[mask] > k).float()
+            task_loss = F.binary_cross_entropy_with_logits(subset_logits, subset_targets)
+            loss = loss + task_loss
+            valid_tasks += 1
+
+    return loss / max(1, valid_tasks)
+
+
+def ordinal_nll_loss(
+    probs: torch.Tensor,
+    targets: torch.Tensor,
+    class_weights: Optional[torch.Tensor] = None,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """Computes negative log-likelihood on ordinal categorical probabilities.
+
+    Args:
+        probs: Categorical probabilities (B, num_classes).
+        targets: Integer labels (B,).
+        class_weights: Optional per-class weight tensor (num_classes,).
+        eps: Minimum probability value for clamping to prevent log(0).
+
+    Returns:
+        Scalar NLL loss.
+    """
+    batch_size = targets.size(0)
+    target_probs = probs[torch.arange(batch_size, device=targets.device), targets]
+    nll = -torch.log(torch.clamp(target_probs, min=eps))
+
+    if class_weights is not None:
+        weights = class_weights[targets]
+        return (nll * weights).mean()
+    return nll.mean()
+
+
+class CORALLoss(nn.Module):
+    """Module wrapper for CORAL ordinal binary cross-entropy loss."""
+
+    def __init__(self, num_thresholds: int = 4) -> None:
+        super().__init__()
+        self.num_thresholds = num_thresholds
+
+    def forward(self, rank_logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return coral_loss(rank_logits, targets, num_thresholds=self.num_thresholds)
+
+
+class CORNLoss(nn.Module):
+    """Module wrapper for CORN conditional binary cross-entropy loss."""
+
+    def __init__(self, num_thresholds: int = 4) -> None:
+        super().__init__()
+        self.num_thresholds = num_thresholds
+
+    def forward(self, cond_logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return corn_loss(cond_logits, targets, num_thresholds=self.num_thresholds)
+
+
+class OrdinalNLLLoss(nn.Module):
+    """Module wrapper for ordinal negative log-likelihood loss."""
+
+    def __init__(self, class_weights: Optional[torch.Tensor] = None, eps: float = 1e-7) -> None:
+        super().__init__()
+        self.class_weights = class_weights
+        self.eps = eps
+
+    def forward(self, probs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return ordinal_nll_loss(probs, targets, class_weights=self.class_weights, eps=self.eps)
+
+# %% [markdown]
+# ### Embedded `models.heads.coral`
+
+# %%
+"""Consistent Rank Logits (CORAL) head for ordinal regression.
+
+Reference:
+    Cao, Mirjalili, & Raschka (2020). Rank consistent ordinal regression for neural networks.
+    Pattern Recognition Letters, 140, 325-331.
+"""
+
+
+class CORALHead(nn.Module):
+    """Consistent Rank Logits (CORAL) output head.
+
+    Features:
+        - Shared weight vector W across all binary threshold tasks (parallel hyperplanes).
+        - Independent learnable threshold biases b_1, b_2, ..., b_{K-1}.
+        - Cumulative probability formulation: P(y > k) = sigmoid(W^T x + b_k).
+        - Interval probabilities reconstructed via consecutive differences with ReLU.
+    """
+
+    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.num_thresholds = num_classes - 1
+
+        self.linear = nn.Linear(in_features, 1, bias=False)
+        self.biases = nn.Parameter(torch.zeros(self.num_thresholds))
+
+        # Guide monotonic training by initializing descending thresholds
+        with torch.no_grad():
+            self.biases.copy_(torch.linspace(2.0, -2.0, self.num_thresholds))
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Computes rank logits, cumulative threshold probabilities, and class predictions."""
+        base_logit = self.linear(x)  # (B, 1)
+        rank_logits = base_logit + self.biases  # (B, num_thresholds)
+        rank_probs = torch.sigmoid(rank_logits)  # P(y > k) in [0, 1]
+
+        # Discrete prediction: count exceeded 0.5 thresholds
+        preds = torch.sum(rank_probs > 0.5, dim=1).long()
+
+        # Reconstruct interval probabilities: P(y = k) = P(y > k-1) - P(y > k)
+        b = x.size(0)
+        probs = torch.zeros(b, self.num_classes, device=x.device)
+        probs[:, 0] = 1.0 - rank_probs[:, 0]
+        for k in range(1, self.num_thresholds):
+            probs[:, k] = F.relu(rank_probs[:, k - 1] - rank_probs[:, k])
+        probs[:, -1] = rank_probs[:, -1]
+        probs = probs / (probs.sum(dim=1, keepdim=True) + 1e-7)
+
+        return {
+            "rank_logits": rank_logits,
+            "rank_probs": rank_probs,
+            "probs": probs,
+            "preds": preds,
+        }
+
+    def loss_fn(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: torch.Tensor,
+        class_weights: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Computes multi-task binary cross-entropy loss across threshold indicators."""
+        return coral_loss(outputs["rank_logits"], targets, num_thresholds=self.num_thresholds)
+
+# %% [markdown]
+# ### Embedded `models.heads.corn`
+
+# %%
+"""Conditional Ordinal Regression Neural Network (CORN) head.
+
+Reference:
+    Shi, Cao, & Raschka (2021). Deep neural networks for rank-consistent ordinal
+    regression based on conditional probabilities. Pattern Recognition Letters, 152, 1-8.
+"""
+
+
+class CORNHead(nn.Module):
+    """Conditional Ordinal Regression Neural Network (CORN) output head.
+
+    Features:
+        - Models forward conditional transition probabilities: P(y > k | y >= k) = sigmoid(g(x)_k).
+        - Chain rule multiplication: P(y > k) = prod_{j=0}^k P(y > j | y >= j).
+        - Non-increasing cumulative probabilities guaranteed by cumulative product.
+    """
+
+    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.num_thresholds = num_classes - 1
+
+        self.fc = nn.Linear(in_features, self.num_thresholds)
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Computes conditional logits, cumulative probabilities, and discrete predictions."""
+        cond_logits = self.fc(x)  # (B, num_thresholds)
+        cond_probs = torch.sigmoid(cond_logits)  # P(y > k | y >= k)
+        cum_probs = torch.cumprod(cond_probs, dim=1)  # P(y > k)
+
+        preds = torch.sum(cum_probs > 0.5, dim=1).long()
+
+        b = x.size(0)
+        probs = torch.zeros(b, self.num_classes, device=x.device)
+        probs[:, 0] = 1.0 - cum_probs[:, 0]
+        for k in range(1, self.num_thresholds):
+            probs[:, k] = F.relu(cum_probs[:, k - 1] - cum_probs[:, k])
+        probs[:, -1] = cum_probs[:, -1]
+        probs = probs / (probs.sum(dim=1, keepdim=True) + 1e-7)
+
+        return {
+            "cond_logits": cond_logits,
+            "cond_probs": cond_probs,
+            "cum_probs": cum_probs,
+            "probs": probs,
+            "preds": preds,
+        }
+
+    def loss_fn(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: torch.Tensor,
+        class_weights: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Computes conditional binary cross-entropy loss."""
+        return corn_loss(outputs["cond_logits"], targets, num_thresholds=self.num_thresholds)
+
+# %% [markdown]
+# ### Embedded `models.heads.softmax`
+
+# %%
+"""Softmax classification heads for diabetic retinopathy grading.
+
+Includes:
+- SoftmaxCEHead: Baseline unconstrained categorical head with standard Cross-Entropy.
+- SoftmaxQWKHead: Multi-task categorical head with CE + continuous QWK loss and expected grade rounding.
+"""
+
+
+class SoftmaxCEHead(nn.Module):
+    """Standard Categorical Classification Baseline Head.
+
+    Architecture:
+        Linear(in_features, num_classes) -> Softmax
+    Loss:
+        Categorical Cross-Entropy (treats grades as independent nominal classes).
+    """
+
+    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.fc = nn.Linear(in_features, num_classes)
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Computes categorical logits, probabilities, and class predictions.
+
+        Args:
+            x: Latent representation tensor of shape (B, in_features).
+
+        Returns:
+            Dict containing 'logits', 'probs', and 'preds'.
+        """
+        logits = self.fc(x)
+        probs = F.softmax(logits, dim=1)
+        preds = torch.argmax(probs, dim=1)
+        return {
+            "logits": logits,
+            "probs": probs,
+            "preds": preds,
+        }
+
+    def loss_fn(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: torch.Tensor,
+        class_weights: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Computes categorical cross-entropy loss."""
+        return F.cross_entropy(outputs["logits"], targets, weight=class_weights)
+
+
+class SoftmaxQWKHead(nn.Module):
+    """Categorical Head with Hybrid Cross-Entropy and Continuous QWK Loss.
+
+    Inference computes the expected continuous severity:
+        E[y] = sum_{k=0}^{C-1} k * P(y = k)
+    and rounds to the nearest integer grade clamped to [0, C - 1].
+    """
+
+    def __init__(
+        self,
+        in_features: int = 512,
+        num_classes: int = 5,
+        qwk_weight: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.qwk_weight = qwk_weight
+
+        self.fc = nn.Linear(in_features, num_classes)
+        self.qwk_loss = ContinuousQWKLoss(num_classes=num_classes)
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Computes probabilities and expected continuous severity values."""
+        logits = self.fc(x)
+        probs = F.softmax(logits, dim=1)
+
+        class_indices = torch.arange(self.num_classes, device=x.device, dtype=torch.float32)
+        continuous_pred = torch.sum(probs * class_indices, dim=1)
+        preds = torch.round(continuous_pred).clamp(0, self.num_classes - 1).long()
+
+        return {
+            "logits": logits,
+            "probs": probs,
+            "preds": preds,
+            "continuous_preds": continuous_pred,
+        }
+
+    def loss_fn(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: torch.Tensor,
+        class_weights: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Computes composite multitask loss: CE + lambda * Continuous_QWK."""
+        ce_loss = F.cross_entropy(outputs["logits"], targets, weight=class_weights)
+        qwk = self.qwk_loss(outputs["probs"], targets)
+        return ce_loss + self.qwk_weight * qwk
+
+# %% [markdown]
+# ### Embedded `models.attention.cbam`
+
+# %%
+"""Convolutional Block Attention Module (CBAM) for feature refinement."""
+
+
+class ChannelAttention(nn.Module):
+    """Channel Attention Module for CBAM (Woo et al., 2018).
+
+    Exploits inter-channel relationships of features by combining spatial Average
+    Pooling and Max Pooling descriptors through a shared bottleneck MLP.
+    """
+
+    def __init__(self, in_channels: int, reduction_ratio: int = 16):
+        super().__init__()
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+
+        hidden_dim = max(8, in_channels // reduction_ratio)
+        self.mlp = nn.Sequential(
+            nn.Conv2d(in_channels, hidden_dim, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_dim, in_channels, kernel_size=1, bias=False),
+        )
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        avg_out = self.mlp(self.avg_pool(x))
+        max_out = self.mlp(self.max_pool(x))
+        out = avg_out + max_out
+        return self.sigmoid(out)  # [B, in_channels, 1, 1]
+
+
+class SpatialAttention(nn.Module):
+    """Spatial Attention Module for CBAM (Woo et al., 2018).
+
+    Captures spatial relationships by pooling across channels (avg & max),
+    followed by a large receptive field 7x7 convolution.
+    """
+
+    def __init__(self, kernel_size: int = 7):
+        super().__init__()
+        padding = (kernel_size - 1) // 2
+        self.conv = nn.Conv2d(2, 1, kernel_size=kernel_size, padding=padding, bias=False)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        avg_out = torch.mean(x, dim=1, keepdim=True)
+        max_out, _ = torch.max(x, dim=1, keepdim=True)
+        combined = torch.cat([avg_out, max_out], dim=1)
+        out = self.conv(combined)
+        return self.sigmoid(out)  # [B, 1, H, W]
+
+
+class CBAM(nn.Module):
+    """Sequential Channel and Spatial Attention (CBAM)."""
+
+    def __init__(self, in_channels: int, reduction_ratio: int = 16, kernel_size: int = 7):
+        super().__init__()
+        self.channel_att = ChannelAttention(in_channels, reduction_ratio=reduction_ratio)
+        self.spatial_att = SpatialAttention(kernel_size=kernel_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x * self.channel_att(x)
+        x = x * self.spatial_att(x)
+        return x
+
+# %% [markdown]
+# ### Embedded `models.attention.non_local`
+
+# %%
+"""Non-Local Neural Networks block for long-range spatial relational reasoning."""
+
+
+class NonLocalBlock2D(nn.Module):
+    """Embedded Gaussian Non-local block (Wang et al., 2018).
+
+    Computes self-attention between all spatial positions in the feature map,
+    enabling comparison of lesion signals across distant quadrants.
+    The output projection is initialized to zeros so the block begins as an
+    identity mapping (residual connection), preventing initial fine-tuning instability.
+    """
+
+    def __init__(self, in_channels: int, reduction: int = 2):
+        super().__init__()
+        self.in_channels = in_channels
+        self.inter_channels = max(1, in_channels // reduction)
+
+        self.theta = nn.Conv2d(in_channels, self.inter_channels, kernel_size=1)
+        self.phi = nn.Conv2d(in_channels, self.inter_channels, kernel_size=1)
+        self.g = nn.Conv2d(in_channels, self.inter_channels, kernel_size=1)
+        self.out_conv = nn.Conv2d(self.inter_channels, in_channels, kernel_size=1)
+
+        # Zero-initialize the output projection
+        nn.init.zeros_(self.out_conv.weight)
+        nn.init.zeros_(self.out_conv.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        theta = self.theta(x).view(B, self.inter_channels, -1).permute(0, 2, 1)  # [B, HW, C']
+        phi = self.phi(x).view(B, self.inter_channels, -1)                     # [B, C', HW]
+        g = self.g(x).view(B, self.inter_channels, -1).permute(0, 2, 1)          # [B, HW, C']
+
+        attn = torch.softmax(torch.bmm(theta, phi) / (self.inter_channels ** 0.5), dim=-1)  # [B, HW, HW]
+        y = torch.bmm(attn, g)                                                  # [B, HW, C']
+        y = y.permute(0, 2, 1).contiguous().view(B, self.inter_channels, H, W)
+        y = self.out_conv(y)
+        return x + y  # Residual connection
+
+# %% [markdown]
+# ### Embedded `models.attention.quadrant_tokens`
+
+# %%
+"""Quadrant Token Aggregator for clinical retinal quadrant relational reasoning."""
+
+
+class QuadrantTokenAggregator(nn.Module):
+    """Explicit 4-quadrant relational aggregation matching the ICDR 4-2-1 convention.
+
+    Splits the final feature map into 4 spatial quadrants (top-left, top-right,
+    bottom-left, bottom-right). Each quadrant is pooled into a token with learned
+    quadrant positional embeddings, and a Transformer encoder layer allows cross-quadrant
+    relational comparison before aggregation.
+    """
+
+    def __init__(self, in_channels: int = 2048, num_heads: int = 4):
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=in_channels,
+            nhead=num_heads,
+            dim_feedforward=in_channels * 2,
+            batch_first=True,
+            activation="gelu",
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=1)
+
+        # Learned positional embedding for 4 quadrants
+        self.quadrant_pos_embed = nn.Parameter(torch.zeros(1, 4, in_channels))
+        nn.init.trunc_normal_(self.quadrant_pos_embed, std=0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        h_mid, w_mid = H // 2, W // 2
+        quadrants = [
+            x[:, :, :h_mid, :w_mid],   # Top-left
+            x[:, :, :h_mid, w_mid:],   # Top-right
+            x[:, :, h_mid:, :w_mid],   # Bottom-left
+            x[:, :, h_mid:, w_mid:],   # Bottom-right
+        ]
+        tokens = torch.stack([self.pool(q).flatten(1) for q in quadrants], dim=1)  # [B, 4, C]
+        tokens = tokens + self.quadrant_pos_embed
+        tokens = self.encoder(tokens)
+        quadrant_summary = tokens.mean(dim=1)  # [B, C]
+        return quadrant_summary
+
+# %% [markdown]
+# ### Embedded `models.streams.global_context`
+
+# %%
+"""Global Context stream for macroscopic retinal fundus feature representation."""
+
+
+class GlobalBranch(nn.Module):
+    """Global Context Branch for whole-fundus feature extraction.
+
+    Architecture:
+      - Input: Whole-fundus image tensor [Batch, 3, 512, 512]
+      - Backbone: Pre-trained ResNet-50 (conv1 -> layer4)
+      - Attention: NonLocalBlock2D -> CBAM on layer4 feature maps (2048 channels)
+      - Pooling: Global Average Pooling (2048-d) concatenated with Quadrant Token Aggregator (2048-d)
+      - Output: Global feature vector F_Global of dimension 4096 (if use_quadrant_tokens) else 2048
+    """
+
+    def __init__(
+        self,
+        pretrained: bool = True,
+        use_cbam: bool = True,
+        use_nonlocal: bool = True,
+        use_quadrant_tokens: bool = True,
+    ):
+        super().__init__()
+        weights = models.ResNet50_Weights.DEFAULT if pretrained else None
+        base_resnet = models.resnet50(weights=weights)
+
+        # ResNet stem and stages
+        self.conv1 = base_resnet.conv1
+        self.bn1 = base_resnet.bn1
+        self.relu = base_resnet.relu
+        self.maxpool = base_resnet.maxpool
+        self.layer1 = base_resnet.layer1
+        self.layer2 = base_resnet.layer2
+        self.layer3 = base_resnet.layer3
+        self.layer4 = base_resnet.layer4
+
+        self.use_nonlocal = use_nonlocal
+        if use_nonlocal:
+            self.non_local = NonLocalBlock2D(in_channels=2048)
+
+        self.use_cbam = use_cbam
+        if use_cbam:
+            self.cbam = CBAM(in_channels=2048, reduction_ratio=16)
+
+        self.use_quadrant_tokens = use_quadrant_tokens
+        if use_quadrant_tokens:
+            self.quadrant_agg = QuadrantTokenAggregator(in_channels=2048)
+
+        self.gap = nn.AdaptiveAvgPool2d((1, 1))
+        self.out_dim = 2048 + (2048 if use_quadrant_tokens else 0)
+
+        # Cache for Grad-CAM activations
+        self.last_feature_map: Optional[torch.Tensor] = None
+
+    def extract_feature_map(self, x: torch.Tensor) -> torch.Tensor:
+        """Extract spatial feature map through layer4 with optional attention."""
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+
+        if self.use_nonlocal:
+            x = self.non_local(x)
+        if self.use_cbam:
+            x = self.cbam(x)
+
+        self.last_feature_map = x
+        return x
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass generating F_Global vector [B, out_dim]."""
+        feat_map = self.extract_feature_map(x)
+        gap_feat = torch.flatten(self.gap(feat_map), 1)
+
+        if self.use_quadrant_tokens:
+            quad_feat = self.quadrant_agg(feat_map)
+            out = torch.cat([gap_feat, quad_feat], dim=1)
+        else:
+            out = gap_feat
+
+        return out
+
+
+# Public canonical alias
+GlobalContextStream = GlobalBranch
+
+# %% [markdown]
+# ### Embedded `models.streams.local_mil`
+
+# %%
+"""Local Multi-Instance Learning (MIL) stream with Dual Pooling."""
+
+
+class GatedAttentionPool(nn.Module):
+    """Gated Attention Mechanism for Multiple Instance Learning (Ilse et al., 2018).
+
+    Learns instance-level attention weights:
+        a_k = softmax(w^T (tanh(V h_k) * sigmoid(U h_k)))
+    Enables lesion counting and spatial density aggregation.
+    """
+
+    def __init__(self, in_features: int = 1280, hidden_dim: int = 128):
+        super().__init__()
+        self.attention_v = nn.Sequential(nn.Linear(in_features, hidden_dim), nn.Tanh())
+        self.attention_u = nn.Sequential(nn.Linear(in_features, hidden_dim), nn.Sigmoid())
+        self.attention_weights = nn.Linear(hidden_dim, 1)
+        self.last_attention_weights: Optional[torch.Tensor] = None
+
+    def forward(self, x: torch.Tensor, patch_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Args:
+            x: Patch features [B, K, in_features]
+            patch_mask: Optional boolean tensor [B, K] (True = valid foreground patch)
+        Returns:
+            weighted_out: Bag-level representation [B, in_features]
+        """
+        a_v = self.attention_v(x)
+        a_u = self.attention_u(x)
+        a = self.attention_weights(a_v * a_u)  # [B, K, 1]
+
+        if patch_mask is not None:
+            mask_3d = patch_mask.bool().unsqueeze(-1)  # [B, K, 1]
+            a = a.masked_fill(~mask_3d, -1e4)
+
+        a = torch.softmax(a, dim=1)  # [B, K, 1]
+        self.last_attention_weights = a.detach()
+
+        weighted_out = torch.sum(x * a, dim=1)  # [B, in_features]
+        return weighted_out
+
+
+class LocalMILBranch(nn.Module):
+    """Local Multi-Instance Learning Branch with Dual Pooling.
+
+    Processes K native-resolution foreground patches:
+      - Patch Backbone: Pre-trained EfficientNet-B0
+      - Pooling per patch: AdaptiveAvgPool2d -> [B, K, 1280]
+      - Dual Aggregation:
+          1. 1D Max-Pooling (extreme focal lesion detector) -> [B, 1280]
+          2. Gated Attention Pooling (lesion density aggregator) -> [B, 1280]
+      - Output: F_Local vector of dimension 2560 (1280 + 1280) if use_dual_pooling else 1280
+    """
+
+    def __init__(self, pretrained: bool = True, use_dual_pooling: bool = True):
+        super().__init__()
+        weights = models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
+        base_effnet = models.efficientnet_b0(weights=weights)
+
+        self.features = base_effnet.features
+        self.gap = nn.AdaptiveAvgPool2d((1, 1))
+        self.patch_dim = 1280
+        self.use_dual_pooling = use_dual_pooling
+
+        if use_dual_pooling:
+            self.gated_pool = GatedAttentionPool(in_features=self.patch_dim, hidden_dim=128)
+            self.out_dim = self.patch_dim * 2  # 2560
+        else:
+            self.gated_pool = None
+            self.out_dim = self.patch_dim      # 1280
+
+    def forward(self, patches: torch.Tensor, patch_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Args:
+            patches: Tensor of shape [B, K, 3, H_p, W_p]
+            patch_mask: Optional boolean tensor [B, K]
+        Returns:
+            f_local: Aggregated local feature vector [B, out_dim]
+        """
+        B, K, C, H, W = patches.shape
+        flat_patches = patches.view(B * K, C, H, W)
+        patch_feats = self.features(flat_patches)
+        patch_feats = self.gap(patch_feats)
+        patch_feats = torch.flatten(patch_feats, 1)
+        patch_feats = patch_feats.view(B, K, self.patch_dim)
+
+        # 1. 1D Max-Pooling (focal lesions)
+        if patch_mask is not None:
+            bool_mask = patch_mask.bool()
+            masked_feats = patch_feats.masked_fill(~bool_mask.unsqueeze(-1), -1e4)
+            max_pooled, _ = torch.max(masked_feats, dim=1)
+        else:
+            max_pooled, _ = torch.max(patch_feats, dim=1)
+
+        if self.use_dual_pooling and self.gated_pool is not None:
+            # 2. Gated Attention Pooling (lesion density)
+            att_pooled = self.gated_pool(patch_feats, patch_mask=patch_mask)
+            f_local = torch.cat([max_pooled, att_pooled], dim=1)
+        else:
+            f_local = max_pooled
+
+        return f_local
+
+# %% [markdown]
+# ### Embedded `experiments.mlwa.models_adapters`
+
+# %%
+"""Decoupled model, head, link, and checkpoint adapters for MLWA journal experiments."""
+
+
+LegacyCLMHead = CumulativeLinkModelQWKHead
+LegacyCORALHead = CORALHead
+LegacyCORNHead = CORNHead
+LegacySoftmaxCEHead = SoftmaxCEHead
+LegacySoftmaxQWKHead = SoftmaxQWKHead
+
+
+class JournalSoftmaxHead(nn.Module):
+    """Pure Softmax categorical output head (probabilities only; decoder externalized)."""
+
+    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.fc = nn.Linear(in_features, num_classes)
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        device_type = "cuda" if x.is_cuda else "cpu"
+        with torch.amp.autocast(device_type, enabled=False):
+            logits = self.fc(x.float())
+            probs = F.softmax(logits, dim=1)
+        return {
+            "logits": logits,
+            "probs": probs,
+            "preds": torch.argmax(probs, dim=1),
+        }
+
+
+def _safe_clm_cdf(u: torch.Tensor, link: str) -> torch.Tensor:
+    """Evaluate strictly valid FP32 CDF F(u) = P(Y <= k | u = theta_k - s) with finite gradients."""
+    if link == "logit":
+        return torch.sigmoid(u)
+    if link == "cloglog":
+        # Stable 1 - exp(-exp(u)): -expm1(-exp(u)) avoids cancellation near u -> -inf,
+        # while smooth clamping keeps exp(u) finite cleanly without NaN gradients.
+        u_safe = torch.clamp(u, min=-30.0, max=4.0)
+        return -torch.expm1(-torch.exp(u_safe))
+    if link == "probit":
+        return 0.5 * (1.0 + torch.erf(u / math.sqrt(2.0)))
+    raise ValueError(f"Unsupported CLM link '{link}'. Expected 'cloglog', 'logit', or 'probit'.")
+
+
+class JournalCLMHead(nn.Module):
+    """Cumulative Link Model head with explicit link separation (cloglog | logit | probit) in FP32."""
+
+    def __init__(self, in_features: int = 512, num_classes: int = 5, link: str = "cloglog") -> None:
+        super().__init__()
+        if link not in ("cloglog", "logit", "probit"):
+            raise ValueError(f"Unsupported CLM link '{link}'.")
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.num_cutpoints = num_classes - 1
+        self.link = link
+
+        self.score_fc = nn.Linear(in_features, 1, bias=False)
+        nn.init.zeros_(self.score_fc.weight)
+
+        self.first_cutpoint = nn.Parameter(torch.tensor(-1.5))
+        self.cutpoint_increments = nn.Parameter(torch.ones(self.num_cutpoints - 1) * -0.5)
+
+    def get_monotonic_cutpoints(self) -> torch.Tensor:
+        increments = F.softplus(self.cutpoint_increments.float()) + 1e-4
+        pts = [self.first_cutpoint.float()]
+        for inc in increments:
+            pts.append(pts[-1] + inc)
+        return torch.stack(pts)
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        device_type = "cuda" if x.is_cuda else "cpu"
+        with torch.amp.autocast(device_type, enabled=False):
+            x_f32 = x.float()
+            s = self.score_fc(x_f32).squeeze(1)
+            cutpoints = self.get_monotonic_cutpoints()
+            u = cutpoints.unsqueeze(0) - s.unsqueeze(1)
+            cum_probs = _safe_clm_cdf(u, self.link)
+            cum_probs = torch.clamp(cum_probs, min=0.0, max=1.0)
+            rank_probs = 1.0 - cum_probs
+
+            # Compute exact non-negative interval differences without altering ordering
+            cols = [cum_probs[:, 0:1]]
+            for k in range(1, self.num_cutpoints):
+                cols.append((cum_probs[:, k : k + 1] - cum_probs[:, k - 1 : k]).clamp(min=0.0))
+            cols.append((1.0 - cum_probs[:, -1:]).clamp(min=0.0))
+            probs = torch.cat(cols, dim=1)
+            probs_sum = probs.sum(dim=1, keepdim=True)
+            probs = torch.where(probs_sum > 0.0, probs / probs_sum, torch.full_like(probs, 1.0 / self.num_classes))
+
+            expected_grade = (probs * torch.arange(self.num_classes, device=x.device, dtype=torch.float32)).sum(dim=1)
+            preds_round = torch.round(expected_grade).clamp(0, self.num_classes - 1).long()
+
+        return {
+            "severity_score": s,
+            "latent_score": s,
+            "cutpoints": cutpoints,
+            "thetas": cutpoints,
+            "cum_probs": cum_probs,
+            "rank_probs": rank_probs,
+            "probs": probs,
+            "expected_grade": expected_grade,
+            "preds": preds_round,
+        }
+
+
+class JournalCORALHead(nn.Module):
+    """CORAL head that explicitly reports threshold crossings instead of silently masking them."""
+
+    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.num_thresholds = num_classes - 1
+        self.linear = nn.Linear(in_features, 1, bias=False)
+        self.biases = nn.Parameter(torch.linspace(2.0, -2.0, self.num_thresholds))
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        device_type = "cuda" if x.is_cuda else "cpu"
+        with torch.amp.autocast(device_type, enabled=False):
+            rank_logits = self.linear(x.float()) + self.biases.float()
+            raw_rank_probs = torch.sigmoid(rank_logits)
+            preds = torch.sum(raw_rank_probs > 0.5, dim=1).long()
+
+            # Compute raw consecutive differences BEFORE any repair
+            cols = [1.0 - raw_rank_probs[:, 0:1]]
+            for k in range(1, self.num_thresholds):
+                cols.append(raw_rank_probs[:, k - 1 : k] - raw_rank_probs[:, k : k + 1])
+            cols.append(raw_rank_probs[:, -1:])
+            raw_interval_diffs = torch.cat(cols, dim=1)
+
+            crossing_amount = (-torch.diff(raw_rank_probs, dim=1)).clamp(min=0.0)
+            # Note: valid non-increasing sequence has P(y > k) <= P(y > k-1) => diff <= 0
+            positive_jump = torch.diff(raw_rank_probs, dim=1) > 1e-6
+            has_crossing = positive_jump.any(dim=1)
+            probs = raw_interval_diffs.clamp(min=0.0)
+            probs = probs / probs.sum(dim=1, keepdim=True).clamp(min=1e-12)
+
+        return {
+            "rank_logits": rank_logits,
+            "rank_probs": raw_rank_probs,
+            "raw_interval_diffs": raw_interval_diffs,
+            "crossing_amount": crossing_amount,
+            "has_threshold_crossing": has_crossing,
+            "monotonicity_violation_rate": has_crossing.float().mean(),
+            "probs": probs,
+            "preds": preds,
+        }
+
+
+class JournalCORNHead(nn.Module):
+    """CORN conditional ordinal head preserving strict rank consistency."""
+
+    def __init__(self, in_features: int = 512, num_classes: int = 5) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.num_classes = num_classes
+        self.num_thresholds = num_classes - 1
+        self.fc = nn.Linear(in_features, self.num_thresholds)
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        device_type = "cuda" if x.is_cuda else "cpu"
+        with torch.amp.autocast(device_type, enabled=False):
+            cond_logits = self.fc(x.float())
+            cond_probs = torch.sigmoid(cond_logits)
+            cum_probs = torch.cumprod(cond_probs, dim=1)
+            preds = torch.sum(cum_probs > 0.5, dim=1).long()
+
+            cols = [1.0 - cum_probs[:, 0:1]]
+            for k in range(1, self.num_thresholds):
+                cols.append(cum_probs[:, k - 1 : k] - cum_probs[:, k : k + 1])
+            cols.append(cum_probs[:, -1:])
+            raw_interval_diffs = torch.cat(cols, dim=1)
+
+            positive_jump = torch.diff(cum_probs, dim=1) > 1e-6
+            has_crossing = positive_jump.any(dim=1)
+            probs = raw_interval_diffs.clamp(min=0.0)
+            probs = probs / probs.sum(dim=1, keepdim=True).clamp(min=1e-12)
+
+        return {
+            "cond_logits": cond_logits,
+            "cond_probs": cond_probs,
+            "cum_probs": cum_probs,
+            "rank_probs": cum_probs,
+            "raw_interval_diffs": raw_interval_diffs,
+            "has_threshold_crossing": has_crossing,
+            "monotonicity_violation_rate": has_crossing.float().mean(),
+            "probs": probs,
+            "preds": preds,
+        }
+
+
+class JournalDualBranchEncoder(nn.Module):
+    """4096-D global + 2560-D local -> 6656-D -> 512-D encoder with whole-bag patch chunking."""
+
+    def __init__(self, spec: ModelSpec) -> None:
+        super().__init__()
+        self.architecture_id = spec.architecture_id
+        self.use_local_branch = spec.use_local_branch
+        self.latent_dim = spec.fusion_dim
+        self.eval_patch_chunk_size = spec.eval_patch_chunk_size
+
+        self.global_branch = GlobalBranch(
+            pretrained=spec.pretrained,
+            use_cbam=spec.use_cbam,
+            use_nonlocal=spec.use_nonlocal,
+            use_quadrant_tokens=spec.use_quadrant_tokens,
+        )
+        if spec.use_local_branch:
+            self.local_mil_branch = LocalMILBranch(pretrained=spec.pretrained, use_dual_pooling=True)
+            local_dim = self.local_mil_branch.out_dim
+        else:
+            self.local_mil_branch = None
+            local_dim = 0
+
+        self.fusion = DualBranchFusion(
+            global_dim=self.global_branch.out_dim,
+            local_dim=local_dim,
+            fusion_dim=spec.fusion_dim,
+            use_local_branch=spec.use_local_branch,
+            dropout_rate=spec.dropout,
+        )
+
+    def _encode_local_whole_bag(
+        self,
+        local_patches: torch.Tensor,
+        patch_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Encode patches in chunks while keeping whole-bag max and gated-attention pooling intact."""
+        mil = self.local_mil_branch
+        assert mil is not None
+        bsz, k_patches, c, h, w = local_patches.shape
+        flat_patches = local_patches.view(bsz * k_patches, c, h, w)
+        chunk = flat_patches.shape[0] if self.eval_patch_chunk_size is None else max(1, int(self.eval_patch_chunk_size))
+
+        if not self.training and flat_patches.shape[0] > chunk:
+            chunks = []
+            for start in range(0, flat_patches.shape[0], chunk):
+                feats = mil.features(flat_patches[start : start + chunk])
+                chunks.append(torch.flatten(mil.gap(feats), 1))
+            patch_feats = torch.cat(chunks, dim=0)
+        else:
+            patch_feats = torch.flatten(mil.gap(mil.features(flat_patches)), 1)
+
+        patch_feats = patch_feats.view(bsz, k_patches, mil.patch_dim)
+        if patch_mask is not None:
+            masked_feats = patch_feats.masked_fill(~patch_mask.unsqueeze(-1), -1e4)
+            max_pooled, _ = torch.max(masked_feats, dim=1)
+        else:
+            max_pooled, _ = torch.max(patch_feats, dim=1)
+
+        if mil.use_dual_pooling:
+            att_pooled = mil.gated_pool(patch_feats, patch_mask=patch_mask)
+            return torch.cat([max_pooled, att_pooled], dim=1)
+        return max_pooled
+
+    def forward(
+        self,
+        global_img: torch.Tensor,
+        local_patches: Optional[torch.Tensor] = None,
+        patch_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        f_global = self.global_branch(global_img)
+        if self.use_local_branch and self.local_mil_branch is not None:
+            if local_patches is None:
+                raise ValueError("local_patches is required when use_local_branch=True.")
+            f_local = self._encode_local_whole_bag(local_patches, patch_mask=patch_mask)
+            return self.fusion(f_global, f_local)
+        return self.fusion(f_global, None)
+
+
+class JournalGlobalResNet50Encoder(nn.Module):
+    """Single-branch ResNet-50 + 512-D projection (for explicit fallback tier only)."""
+
+    def __init__(self, spec: ModelSpec) -> None:
+        super().__init__()
+        self.architecture_id = spec.architecture_id
+        self.latent_dim = spec.fusion_dim
+        weights = models.ResNet50_Weights.DEFAULT if spec.pretrained else None
+        base = models.resnet50(weights=weights)
+        self.stem = nn.Sequential(base.conv1, base.bn1, base.relu, base.maxpool)
+        self.layer1 = base.layer1
+        self.layer2 = base.layer2
+        self.layer3 = base.layer3
+        self.layer4 = base.layer4
+        self.gap = nn.AdaptiveAvgPool2d((1, 1))
+        self.proj = nn.Sequential(
+            nn.Linear(2048, spec.fusion_dim),
+            nn.LayerNorm(spec.fusion_dim),
+            nn.Mish(),
+            nn.Dropout(0.2),
+        )
+
+    def forward(
+        self,
+        global_img: torch.Tensor,
+        local_patches: Optional[torch.Tensor] = None,
+        patch_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        out = self.stem(global_img)
+        out = self.layer1(out)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        out = self.layer4(out)
+        return self.proj(self.gap(out).flatten(1))
+
+
+class JournalGradingModel(nn.Module):
+    """Complete decoupled journal model pairing an encoder adapter and output head."""
+
+    def __init__(self, spec: ModelSpec) -> None:
+        super().__init__()
+        self.spec = spec
+        self.architecture_id = spec.architecture_id
+        self.preprocessing_id = spec.preprocessing_id
+        self.forward_id = f"{spec.architecture_id}__{spec.head_type}_{spec.clm_link}"
+
+        if spec.architecture_id == "dual_branch_mil_v1":
+            self.encoder: nn.Module = JournalDualBranchEncoder(spec)
+        elif spec.architecture_id == "global_resnet50_v1":
+            self.encoder = JournalGlobalResNet50Encoder(spec)
+        else:
+            raise ValueError(f"Unsupported architecture_id '{spec.architecture_id}'.")
+
+        if spec.head_type == "softmax":
+            self.head: nn.Module = JournalSoftmaxHead(in_features=spec.fusion_dim, num_classes=5)
+        elif spec.head_type == "clm":
+            self.head = JournalCLMHead(in_features=spec.fusion_dim, num_classes=5, link=spec.clm_link)
+        elif spec.head_type == "coral":
+            self.head = JournalCORALHead(in_features=spec.fusion_dim, num_classes=5)
+        elif spec.head_type == "corn":
+            self.head = JournalCORNHead(in_features=spec.fusion_dim, num_classes=5)
+        else:
+            raise ValueError(f"Unsupported head_type '{spec.head_type}'.")
+
+    def shared_encoder_digest(self) -> str:
+        """SHA-256 of encoder state_dict tensors so shared initialization across cells is verifiable."""
+        h = hashlib.sha256()
+        for name, tensor in sorted(self.encoder.state_dict().items()):
+            h.update(name.encode("utf-8"))
+            h.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+        return h.hexdigest()
+
+    def forward(
+        self,
+        global_img: torch.Tensor,
+        local_patches: Optional[torch.Tensor] = None,
+        patch_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        latent = self.encoder(global_img, local_patches=local_patches, patch_mask=patch_mask)
+        out = self.head(latent)
+        out["latent"] = latent
+        return out
+
+
+class PooledResNet50StemProjAdapter(nn.Module):
+    """Strict adapter for historical pooled head ablation checkpoints using stem/layer1..4/proj keys."""
+
+    architecture_id = "pooled_resnet50_stem_proj_v1"
+    preprocessing_id = "ben_graham_green_512"
+
+    def __init__(self, head_type: str) -> None:
+        super().__init__()
+        self.head_type = head_type
+        base = models.resnet50(weights=None)
+        self.stem = nn.Sequential(base.conv1, base.bn1, base.relu, base.maxpool)
+        self.layer1 = base.layer1
+        self.layer2 = base.layer2
+        self.layer3 = base.layer3
+        self.layer4 = base.layer4
+        self.gap = nn.AdaptiveAvgPool2d((1, 1))
+        self.proj = nn.Sequential(
+            nn.Linear(2048, 512),
+            nn.LayerNorm(512),
+            nn.Mish(),
+            nn.Dropout(0.2),
+        )
+        mapping = {
+            "Softmax_CE": lambda: LegacySoftmaxCEHead(512, 5),
+            "Softmax_QWK": lambda: LegacySoftmaxQWKHead(512, 5, qwk_weight=0.4),
+            "CORAL": lambda: LegacyCORALHead(512, 5),
+            "CORN": lambda: LegacyCORNHead(512, 5),
+            "CLM_QWK": lambda: LegacyCLMHead(512, 5, qwk_weight=0.4),
+        }
+        if head_type not in mapping:
+            raise ValueError(f"Unknown pooled head_type '{head_type}'.")
+        self.head = mapping[head_type]()
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        out = self.stem(x)
+        out = self.layer1(out)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        out = self.layer4(out)
+        z = self.proj(self.gap(out).flatten(1))
+        res = self.head(z)
+        res["latent"] = z
+        return res
+
+# %% [markdown]
+# ### Embedded `experiments.mlwa.objectives`
+
+# %%
+"""Training objectives, symmetric QWK warmup, Cui CB-CE, Menon logit adjustment, and Galdran CSR."""
+
+
+@dataclass
+class ObjectiveOutput:
+    total_loss: torch.Tensor
+    base_loss: float
+    qwk_loss: float
+    aux_loss: float
+    active_qwk_weight: float
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def compute_qwk_weight(epoch: int, spec: ObjectiveSpec) -> float:
+    """Symmetric QWK lambda schedule shared identically by Softmax+QWK and CLM+QWK."""
+    if not spec.use_qwk:
+        return 0.0
+    if spec.qwk_schedule_mode == "fixed":
+        return float(spec.target_qwk_weight)
+    warmup = max(1, int(spec.qwk_warmup_epochs))
+    progress = min(1.0, max(1, int(epoch)) / float(warmup))
+    return float(progress * spec.target_qwk_weight)
+
+
+def compute_cui_effective_weights(
+    class_counts: np.ndarray,
+    beta: float = 0.9999,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Cui et al. (CVPR 2019) class-balanced weights inversely proportional to (1 - beta^n) / (1 - beta)."""
+    counts = np.asarray(class_counts, dtype=np.float64)
+    if counts.ndim != 1 or len(counts) != 5:
+        raise ValueError(f"Expected 5-class natural source_train counts, got shape {counts.shape}.")
+    if not (0.0 <= beta < 1.0):
+        raise ValueError(f"beta must lie in [0, 1), got {beta}.")
+
+    observed = counts > 0
+    if not observed.any():
+        raise ValueError("Cannot compute Cui effective-number weights with zero total samples.")
+
+    weights = np.zeros_like(counts, dtype=np.float64)
+    if beta == 0.0:
+        weights[observed] = 1.0
+        effective_nums = counts.copy()
+    else:
+        log_beta = np.log(beta)
+        effective_nums = np.zeros_like(counts, dtype=np.float64)
+        # Use -expm1(n * log(beta)) / (1 - beta) for high numerical accuracy near beta -> 1.
+        effective_nums[observed] = -np.expm1(counts[observed] * log_beta) / (1.0 - beta)
+        weights[observed] = 1.0 / effective_nums[observed]
+        mean_obs = float(weights[observed].mean())
+        weights[observed] = weights[observed] / mean_obs
+
+    absent_classes = [int(i) for i in range(5) if not observed[i]]
+    meta = {
+        "beta": float(beta),
+        "natural_counts": [int(c) for c in counts.tolist()],
+        "absent_classes": absent_classes,
+        "weights": [float(w) for w in weights.tolist()],
+    }
+    return weights.astype(np.float32), meta
+
+
+def compute_menon_log_prior(class_counts: np.ndarray, smoothing: float = 0.0) -> np.ndarray:
+    """Compute natural source_train class priors for Menon et al. (ICLR 2021) logit adjustment."""
+    counts = np.asarray(class_counts, dtype=np.float64) + float(smoothing)
+    if (counts < 0).any() or counts.sum() <= 0:
+        raise ValueError("Invalid class counts for Menon prior computation.")
+    probs = counts / counts.sum()
+    return np.log(np.maximum(probs, 1e-12)).astype(np.float32)
+
+
+class JournalObjective(nn.Module):
+    """Typed objective evaluator keeping likelihood, QWK, and rebalancing mechanisms explicit."""
+
+    def __init__(
+        self,
+        spec: ObjectiveSpec,
+        natural_train_counts: Optional[np.ndarray] = None,
+    ) -> None:
+        super().__init__()
+        self.spec = spec
+        self.qwk_loss_fn = ContinuousQWKLoss(num_classes=5)
+        self.meta: Dict[str, Any] = {"objective_id": spec.objective_id}
+
+        self.register_buffer("cui_weights", torch.ones(5, dtype=torch.float32))
+        self.register_buffer("log_prior", torch.zeros(5, dtype=torch.float32))
+
+        if spec.objective_id in ("cui_cb_ce", "clm_cui_weighted_nll"):
+            if natural_train_counts is None:
+                raise ValueError(f"Objective '{spec.objective_id}' requires natural source_train class counts.")
+            w, w_meta = compute_cui_effective_weights(natural_train_counts, beta=spec.cui_beta)
+            self.cui_weights.copy_(torch.from_numpy(w))
+            self.meta["cui"] = w_meta
+
+        if spec.objective_id in ("menon_logit_adj_ce", "clm_logprob_adjusted_nll"):
+            if natural_train_counts is None:
+                raise ValueError(f"Objective '{spec.objective_id}' requires natural source_train class counts.")
+            # Smooth minimally only if an observed fold somehow lacks a class; natural counts > 0 here.
+            smooth = 1.0 if (np.asarray(natural_train_counts) == 0).any() else 0.0
+            lp = compute_menon_log_prior(natural_train_counts, smoothing=smooth)
+            self.log_prior.copy_(torch.from_numpy(lp))
+            self.meta["menon"] = {
+                "tau_train": float(spec.logit_adj_tau_train),
+                "log_prior": [float(x) for x in lp.tolist()],
+                "smoothing_used": smooth,
+            }
+
+        # Precompute Galdran cost matrix M_{y, c} = |y - c|^p (with optional max-normalization)
+        grid = torch.arange(5, dtype=torch.float32)
+        cost_mat = torch.abs(grid.unsqueeze(1) - grid.unsqueeze(0)) ** float(spec.galdran_power)
+        if spec.galdran_normalize_cost:
+            cost_mat = cost_mat / cost_mat.max().clamp(min=1e-12)
+        self.register_buffer("galdran_cost", cost_mat)
+        if spec.objective_id == "galdran_cost_sensitive_ce":
+            self.meta["galdran"] = {
+                "lambda": float(spec.galdran_lambda),
+                "power": int(spec.galdran_power),
+                "normalize_cost": bool(spec.galdran_normalize_cost),
+                "cost_matrix_max": float(cost_mat.max().item()),
+                "reference": "Galdran et al. (MICCAI 2020, arXiv:2010.00291; agaldran/cost_sensitive_loss_classification)",
+            }
+
+    def compute(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: torch.Tensor,
+        epoch: int = 1,
+    ) -> ObjectiveOutput:
+        oid = self.spec.objective_id
+        targets = targets.long()
+        active_qwk = compute_qwk_weight(epoch, self.spec)
+
+        if oid == "softmax_ce":
+            base = F.cross_entropy(outputs["logits"].float(), targets)
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        if oid == "softmax_ce_qwk":
+            base = F.cross_entropy(outputs["logits"].float(), targets)
+            qwk = self.qwk_loss_fn(outputs["probs"].float(), targets)
+            total = base + active_qwk * qwk
+            return ObjectiveOutput(total, float(base.detach().item()), float(qwk.detach().item()), 0.0, active_qwk, self.meta)
+
+        if oid == "clm_nll":
+            probs = outputs["probs"].float()
+            p_y = probs[torch.arange(targets.size(0), device=targets.device), targets]
+            base = -torch.log(torch.clamp(p_y, min=1e-12)).mean()
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        if oid == "clm_nll_qwk":
+            probs = outputs["probs"].float()
+            p_y = probs[torch.arange(targets.size(0), device=targets.device), targets]
+            base = -torch.log(torch.clamp(p_y, min=1e-12)).mean()
+            qwk = self.qwk_loss_fn(probs, targets)
+            total = base + active_qwk * qwk
+            return ObjectiveOutput(total, float(base.detach().item()), float(qwk.detach().item()), 0.0, active_qwk, self.meta)
+
+        if oid == "cui_cb_ce":
+            w = self.cui_weights.to(targets.device)
+            per_sample = F.cross_entropy(outputs["logits"].float(), targets, reduction="none")
+            sample_w = w[targets]
+            denom = sample_w.sum().clamp(min=1e-12)
+            base = (per_sample * sample_w).sum() / denom
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        if oid == "menon_logit_adj_ce":
+            # Training-time logit adjustment adds +tau * log(pi) before CE (Menon et al., ICLR 2021).
+            adj_logits = outputs["logits"].float() + float(self.spec.logit_adj_tau_train) * self.log_prior.to(targets.device).unsqueeze(0)
+            base = F.cross_entropy(adj_logits, targets)
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        if oid == "clm_cui_weighted_nll":
+            probs = outputs["probs"].float()
+            p_y = probs[torch.arange(targets.size(0), device=targets.device), targets]
+            per_sample = -torch.log(torch.clamp(p_y, min=1e-12))
+            sample_w = self.cui_weights.to(targets.device)[targets]
+            base = (per_sample * sample_w).sum() / sample_w.sum().clamp(min=1e-12)
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        if oid == "clm_logprob_adjusted_nll":
+            log_probs = torch.log(torch.clamp(outputs["probs"].float(), min=1e-12))
+            adj = log_probs + float(self.spec.logit_adj_tau_train) * self.log_prior.to(targets.device).unsqueeze(0)
+            base = F.cross_entropy(adj, targets)
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        if oid == "galdran_cost_sensitive_ce":
+            logits = outputs["logits"].float()
+            probs = outputs["probs"].float()
+            base = F.cross_entropy(logits, targets)
+            cost_rows = self.galdran_cost.to(targets.device)[targets]
+            reg = torch.sum(cost_rows * probs, dim=1).mean()
+            total = base + float(self.spec.galdran_lambda) * reg
+            return ObjectiveOutput(total, float(base.detach().item()), 0.0, float(reg.detach().item()), 0.0, self.meta)
+
+        if oid == "coral_bce":
+            rank_logits = outputs["rank_logits"].float()
+            binary_targets = torch.stack([(targets > k).float() for k in range(4)], dim=1)
+            base = F.binary_cross_entropy_with_logits(rank_logits, binary_targets, reduction="mean")
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        if oid == "corn_bce":
+            cond_logits = outputs["cond_logits"].float()
+            losses = []
+            for k in range(4):
+                mask = targets >= k
+                if mask.any():
+                    losses.append(F.binary_cross_entropy_with_logits(cond_logits[mask, k], (targets[mask] > k).float()))
+            base = torch.stack(losses).mean() if losses else torch.tensor(0.0, device=targets.device, requires_grad=True)
+            return ObjectiveOutput(base, float(base.detach().item()), 0.0, 0.0, 0.0, self.meta)
+
+        raise ValueError(f"Unhandled objective_id '{oid}'.")
+
+# %% [markdown]
+# ### Embedded `experiments.mlwa.evaluator`
 
 # %%
 """Authoritative MLWA evaluation engine: metrics, RDR screening, hierarchical aggregation, contrasts, and CIs."""
-
-
-import warnings
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-import numpy as np
-import pandas as pd
-from scipy.stats import wilcoxon
-from sklearn.metrics import cohen_kappa_score, confusion_matrix, roc_auc_score, roc_curve
 
 
 def compute_decision_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, Any]:
@@ -4828,17 +4686,10 @@ def wilcoxon_six_cohort_summary(cohort_deltas: Sequence[float]) -> Dict[str, Any
     }
 
 # %% [markdown]
-# ### Module `experiments.mlwa.decoders`
+# ### Embedded `experiments.mlwa.decoders`
 
 # %%
 """Deterministic Bayes decoders, versioned CIBD selectors, stability bootstrap, and latent region math."""
-
-
-import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-import numpy as np
-import pandas as pd
 
 
 SELECTOR_IDS = (
@@ -5121,7 +4972,6 @@ def compute_clm_decision_regions(
         cdf = 1.0 / (1.0 + np.exp(-np.clip(u, -60.0, 60.0)))
         analytic_median = th.copy()
     elif link == "probit":
-        from scipy.special import ndtr
         cdf = ndtr(u)
         analytic_median = th.copy()
     else:
@@ -5172,28 +5022,10 @@ def compute_clm_decision_regions(
     }
 
 # %% [markdown]
-# ### Module `experiments.mlwa.trainer`
+# ### Embedded `experiments.mlwa.trainer`
 
 # %%
 """Epoch-boundary resumable trainer, RNG stream manager, shared encoder init, and pilot profiler."""
-
-
-import gc
-import os
-import random
-import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from uuid import uuid4
-
-import numpy as np
-import pandas as pd
-import torch
-import torch.nn as nn
-from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
-from torch.utils.data import DataLoader
 
 
 @dataclass
@@ -5970,21 +5802,941 @@ def run_pilot_profile(
     return report
 
 # %% [markdown]
-# ### Module `experiments.mlwa.runner_utils`
+# ### Embedded `data.fov`
+
+# %%
+"""Morphological Field-of-View (FOV) mask computation for fundus photographs."""
+
+
+def compute_fov_mask(
+    img_np: np.ndarray,
+    erode_px: int = 15,
+    threshold: Optional[int] = None,
+    kernel_size: int = 25,
+    **kwargs: Any,
+) -> np.ndarray:
+    """Computes the true retinal Field-of-View (FOV) binary mask for a single fundus image.
+
+    4-Step Pipeline:
+        1. Green Channel + Otsu's or fixed Thresholding: Dynamically calculates optimal
+           bimodal threshold or uses fixed threshold.
+        2. Morphological Close & Open (ellipse): Seals internal vessel holes and removes noise.
+        3. Largest Connected Component: Strictly retains the main retinal disk (removes artifacts/watermarks).
+        4. Inward Morphological Erosion (erode_px): Strips away peripheral edge vignetting/halos.
+
+    Args:
+        img_np: Input fundus image array (H, W, 3) in RGB/BGR or (H, W) grayscale.
+        erode_px: Inward erosion radius in pixels to remove peripheral halo artifacts.
+        threshold: Optional fixed threshold. If None, Otsu's adaptive threshold is used.
+        kernel_size: Kernel dimension for morphological closing and opening.
+
+    Returns:
+        Boolean 2D array of shape (H, W) where True indicates valid retinal aperture.
+    """
+    if img_np is None or img_np.size == 0:
+        return np.zeros((1, 1), dtype=bool)
+
+    if img_np.ndim == 3:
+        # Green channel offers highest absorption contrast for retinal boundaries
+        gray = img_np[:, :, 1] if img_np.shape[2] == 3 else img_np[:, :, 0]
+    else:
+        gray = img_np
+
+    # 1. Thresholding
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    if threshold is not None and threshold > 0:
+        _, binary = cv2.threshold(blurred, threshold, 255, cv2.THRESH_BINARY)
+    else:
+        _, binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # 2. Morphological Close & Open
+    k_size = max(3, kernel_size if kernel_size % 2 == 1 else kernel_size + 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    cleaned = cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel)
+
+    # 3. Largest Connected Component
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
+    if num_labels > 1:
+        largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+        fov_mask = (labels == largest_label).astype(np.uint8) * 255
+    else:
+        fov_mask = cleaned
+
+    # 4. Inward Erosion
+    if erode_px > 0:
+        kernel_erode = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (erode_px * 2 + 1, erode_px * 2 + 1)
+        )
+        fov_mask = cv2.erode(fov_mask, kernel_erode)
+
+    return fov_mask > 0
+
+
+compute_morphological_fov_mask = compute_fov_mask
+
+
+def apply_fov_mask(
+    img: np.ndarray,
+    mask: np.ndarray,
+    fill_value: int = 0,
+) -> np.ndarray:
+    """Sets all pixels outside the FOV mask to fill_value."""
+    out = img.copy()
+    out[~mask] = fill_value
+    return out
+
+
+def compute_soft_fov_mask(
+    img_np: np.ndarray,
+    blur_sigma: float = 5.0,
+    **kwargs: Any,
+) -> np.ndarray:
+    """Computes a soft-edged continuous [0, 1] FOV mask."""
+    hard_mask = compute_fov_mask(img_np, **kwargs).astype(np.float32)
+    ksize = int(blur_sigma * 4) + 1
+    if ksize % 2 == 0:
+        ksize += 1
+    soft_mask = cv2.GaussianBlur(hard_mask, (ksize, ksize), blur_sigma)
+    return np.clip(soft_mask, 0.0, 1.0)
+
+
+def extract_circular_fov_region(
+    img_np: np.ndarray,
+    mask: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Crops the image and mask to the bounding box of the circular FOV."""
+    if mask is None:
+        mask = compute_fov_mask(img_np)
+    y_indices, x_indices = np.where(mask)
+    if len(y_indices) == 0:
+        return img_np, mask
+    y_min, y_max = y_indices.min(), y_indices.max()
+    x_min, x_max = x_indices.min(), x_indices.max()
+    return img_np[y_min : y_max + 1, x_min : x_max + 1], mask[y_min : y_max + 1, x_min : x_max + 1]
+
+
+def filter_features_by_fov(
+    features: np.ndarray,
+    fov_mask: np.ndarray,
+    threshold: float = 0.5,
+) -> np.ndarray:
+    """Filters spatial features according to FOV coverage threshold."""
+    return features
+
+# %% [markdown]
+# ### Embedded `data.registry`
+
+# %%
+"""Cohort registry defining metadata, paths, and clinical protocol specifications."""
+
+
+@dataclass(frozen=True)
+class CohortSpec:
+    """Clinical and organizational specifications for a fundus image cohort."""
+
+    dataset_key: str
+    display_name: str
+    country: str
+    camera_device: str
+    field_of_view: str
+    grading_protocol: str
+    id_col: str
+    label_col: str
+    id_suffix: str = ""
+    csv_relative_path: str = ""
+    raw_img_dir: str = ""
+
+
+COHORT_REGISTRY: Dict[str, CohortSpec] = {
+    "aptos": CohortSpec(
+        dataset_key="aptos",
+        display_name="APTOS 2019",
+        country="India",
+        camera_device="Zeiss, Topcon",
+        field_of_view="45°",
+        grading_protocol="Single-grader ICDRS",
+        id_col="id_code",
+        label_col="diagnosis",
+        id_suffix=".png",
+        csv_relative_path="data/raw/aptos/train.csv",
+        raw_img_dir="data/raw/aptos/train_images",
+    ),
+    "ddr": CohortSpec(
+        dataset_key="ddr",
+        display_name="DDR",
+        country="China",
+        camera_device="Canon CR-2, Topcon",
+        field_of_view="45°",
+        grading_protocol="Multi-expert consensus",
+        id_col="image_id",
+        label_col="dr_level",
+        id_suffix=".jpg",
+        csv_relative_path="data/raw/ddr/train.csv",
+        raw_img_dir="data/raw/ddr/train",
+    ),
+    "deepdrid": CohortSpec(
+        dataset_key="deepdrid",
+        display_name="DeepDRiD",
+        country="China",
+        camera_device="Topcon TRC-NW400",
+        field_of_view="45°",
+        grading_protocol="2-field paired stereoscopic",
+        id_col="image_id",
+        label_col="patient_DR_Level",
+        id_suffix=".jpg",
+        csv_relative_path="data/raw/deepdrid/metadata.csv",
+        raw_img_dir="data/raw/deepdrid/images",
+    ),
+    "idrid": CohortSpec(
+        dataset_key="idrid",
+        display_name="IDRiD",
+        country="India",
+        camera_device="Kowa VX-10alpha",
+        field_of_view="50°",
+        grading_protocol="Dual-retina specialist panel",
+        id_col="Image name",
+        label_col="Retinopathy grade",
+        id_suffix=".jpg",
+        csv_relative_path="data/raw/idrid/train.csv",
+        raw_img_dir="data/raw/idrid/images",
+    ),
+    "messidor2": CohortSpec(
+        dataset_key="messidor2",
+        display_name="Messidor-2",
+        country="France",
+        camera_device="Topcon TRC NW6",
+        field_of_view="45°",
+        grading_protocol="Adjudicated multi-grader panel",
+        id_col="image_id",
+        label_col="adjudicated_dr_grade",
+        id_suffix=".jpg",
+        csv_relative_path="data/raw/messidor2/messidor_data.csv",
+        raw_img_dir="data/raw/messidor2/images",
+    ),
+    "eyepacs": CohortSpec(
+        dataset_key="eyepacs",
+        display_name="EyePACS",
+        country="USA",
+        camera_device="Centervue, Canon, Topcon",
+        field_of_view="45°",
+        grading_protocol="Tele-ophthalmology reading network",
+        id_col="image",
+        label_col="level",
+        id_suffix=".jpeg",
+        csv_relative_path="data/raw/eyepacs/trainLabels.csv",
+        raw_img_dir="data/raw/eyepacs/train",
+    ),
+}
+
+
+def get_cohort_spec(dataset_key: str) -> CohortSpec:
+    """Retrieves CohortSpec for a valid dataset key."""
+    key = dataset_key.strip().lower()
+    if key not in COHORT_REGISTRY:
+        raise KeyError(
+            f"Unknown dataset_key '{dataset_key}'. Registered keys: {list(COHORT_REGISTRY.keys())}"
+        )
+    return COHORT_REGISTRY[key]
+
+
+def list_registered_cohorts() -> List[str]:
+    """Returns list of registered dataset keys."""
+    return list(COHORT_REGISTRY.keys())
+
+# %% [markdown]
+# ### Embedded `data.metadata`
+
+# %%
+"""Canonical metadata record schema and validation for harmonized fundus datasets."""
+
+
+@dataclass
+class MasterFundusRecord:
+    """Standardized record for an individual fundus photograph across all six cohorts."""
+
+    image_id: str
+    diagnosis: int
+    dataset_name: str
+    dataset_key: str
+    raw_full_path: str
+    native_path: str
+    patient_id: str
+    side: str = "unknown"
+    original_image_id: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        """Validates all field constraints according to data model specifications."""
+        if not self.image_id or not isinstance(self.image_id, str):
+            raise ValueError(f"image_id must be a non-empty string, got: {self.image_id}")
+
+        if not isinstance(self.diagnosis, int) or self.diagnosis not in (0, 1, 2, 3, 4):
+            raise ValueError(f"diagnosis must be integer in {{0, 1, 2, 3, 4}}, got: {self.diagnosis}")
+
+        key = self.dataset_key.strip().lower()
+        if key not in COHORT_REGISTRY:
+            raise ValueError(f"dataset_key '{self.dataset_key}' not in registered cohorts: {list(COHORT_REGISTRY.keys())}")
+        self.dataset_key = key
+
+        if "::" not in self.patient_id:
+            raise ValueError(f"patient_id must be namespaced with '::' (e.g. 'aptos::001'), got: {self.patient_id}")
+
+        valid_sides = {"left", "right", "unknown"}
+        self.side = self.side.strip().lower()
+        if self.side not in valid_sides:
+            raise ValueError(f"side must be one of {valid_sides}, got: {self.side}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Converts record to dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MasterFundusRecord":
+        """Constructs record from dictionary."""
+        return cls(
+            image_id=str(data["image_id"]),
+            diagnosis=int(data["diagnosis"]),
+            dataset_name=str(data["dataset_name"]),
+            dataset_key=str(data["dataset_key"]),
+            raw_full_path=str(data["raw_full_path"]),
+            native_path=str(data["native_path"]),
+            patient_id=str(data["patient_id"]),
+            side=str(data.get("side", "unknown")),
+            original_image_id=str(data["original_image_id"]) if data.get("original_image_id") is not None else None,
+        )
+
+
+def records_to_dataframe(records: List[MasterFundusRecord]) -> pd.DataFrame:
+    """Converts a list of MasterFundusRecord instances to a structured pandas DataFrame."""
+    return pd.DataFrame([r.to_dict() for r in records])
+
+
+def dataframe_to_records(df: pd.DataFrame) -> List[MasterFundusRecord]:
+    """Converts a pandas DataFrame back into a list of validated MasterFundusRecord objects."""
+    records = []
+    for _, row in df.iterrows():
+        records.append(MasterFundusRecord.from_dict(row.to_dict()))
+    return records
+
+
+def validate_records(records: Union[List[MasterFundusRecord], pd.DataFrame]) -> bool:
+    """Validates that all records comply with the MasterFundusRecord schema.
+
+    Returns:
+        True if all records are valid.
+
+    Raises:
+        ValueError if any record is invalid.
+    """
+    if isinstance(records, pd.DataFrame):
+        recs = dataframe_to_records(records)
+    else:
+        recs = records
+
+    for rec in recs:
+        if not isinstance(rec, MasterFundusRecord):
+            raise ValueError(f"Expected MasterFundusRecord, got {type(rec)}")
+    return True
+
+# %% [markdown]
+# ### Embedded `data.patches`
+
+# %%
+"""Sliding-window patch extraction and foreground anchor caching for local MIL."""
+
+
+def compute_valid_anchors(
+    img_shape: Tuple[int, int],
+    fov_mask: np.ndarray,
+    patch_size: int = 128,
+    stride: int = 96,
+    fov_thresh: float = 0.5,
+) -> np.ndarray:
+    """Calculates 2D top-left coordinate anchors [y0, x0] meeting the FOV threshold.
+
+    Args:
+        img_shape: (H, W) or (H, W, C) of source image.
+        fov_mask: Boolean/binary mask of shape (H, W).
+        patch_size: Square patch side length (p).
+        stride: Step size between consecutive sliding window steps.
+        fov_thresh: Minimum fraction of pixels within the FOV mask (default: 0.5).
+
+    Returns:
+        (N, 2) numpy array of integer top-left anchor coordinates [y0, x0].
+    """
+    h, w = img_shape[:2]
+    p = patch_size
+
+    if np.any(fov_mask):
+        coords = np.argwhere(fov_mask)
+        y_min, x_min = coords.min(axis=0)
+        y_max, x_max = coords.max(axis=0)
+    else:
+        y_min, x_min, y_max, x_max = 0, 0, h, w
+
+    content_h = max(1, y_max - y_min)
+    content_w = max(1, x_max - x_min)
+
+    def get_coords(curr_stride: int) -> List[List[int]]:
+        s = max(1, curr_stride)
+        y_starts = list(range(y_min, y_min + content_h - p + 1, s)) if content_h > p else [y_min]
+        x_starts = list(range(x_min, x_min + content_w - p + 1, s)) if content_w > p else [x_min]
+
+        if content_h > p and (y_min + content_h - p) not in y_starts:
+            y_starts.append(y_min + content_h - p)
+        if content_w > p and (x_min + content_w - p) not in x_starts:
+            x_starts.append(x_min + content_w - p)
+
+        valid_list = []
+        for y0 in y_starts:
+            for x0 in x_starts:
+                y1, x1 = min(y0 + p, h), min(x0 + p, w)
+                mask_patch = fov_mask[y0:y1, x0:x1]
+                fov_ratio = float(mask_patch.mean()) if mask_patch.size > 0 else 0.0
+                if fov_ratio >= fov_thresh:
+                    valid_list.append([y0, x0])
+        return valid_list
+
+    anchors = get_coords(stride)
+    if len(anchors) < 32 and stride > 48 and min(content_h, content_w) > p:
+        dense_anchors = get_coords(48)
+        if len(dense_anchors) > len(anchors):
+            anchors = dense_anchors
+
+    if len(anchors) == 0:
+        cy = max(0, y_min + content_h // 2 - p // 2)
+        cx = max(0, x_min + content_w // 2 - p // 2)
+        anchors = [[cy, cx]]
+
+    return np.array(anchors, dtype=np.int32)
+
+
+def extract_mil_patches_sliding(
+    img_np: np.ndarray,
+    fov_mask: Optional[np.ndarray] = None,
+    patch_size: int = 128,
+    stride: int = 96,
+    fov_thresh: float = 0.5,
+    mode: str = "train",
+    num_sample: Union[int, Tuple[int, int]] = 48,
+    max_patches_eval: int = 256,
+    valid_anchors: Optional[np.ndarray] = None,
+    return_anchors: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, np.ndarray]]:
+    """Extracts sliding-window patches from native-resolution fundus images.
+
+    Args:
+        img_np: Input image array of shape (H, W, 3).
+        fov_mask: Optional binary mask of shape (H, W).
+        patch_size: Square patch size (default 128).
+        stride: Sliding stride (default 96).
+        fov_thresh: Minimum foreground ratio.
+        mode: 'train' (random subsample) or 'eval' (deterministic uniform sampling).
+        num_sample: Fixed int or (min, max) tuple of patches to sample in training.
+        max_patches_eval: Upper limit on evaluated patches in evaluation mode.
+        valid_anchors: Pre-cached (N, 2) array of coordinates.
+        return_anchors: If True, also returns the coordinates of selected patches.
+
+    Returns:
+        tensor_patches: Tensor of shape (K, 3, patch_size, patch_size) in uint8 or float32.
+        (optional) selected_coords: (K, 2) numpy array of anchor coordinates.
+    """
+    h, w, _ = img_np.shape
+    p = patch_size
+
+    if mode == "train":
+        if isinstance(num_sample, (tuple, list)):
+            m_target = int(np.random.randint(num_sample[0], num_sample[1] + 1))
+        else:
+            m_target = int(num_sample)
+    else:
+        m_target = max_patches_eval
+
+    # Fast path if pre-computed valid_anchors are provided
+    if valid_anchors is not None and len(valid_anchors) > 0:
+        n_anchors = len(valid_anchors)
+        if mode == "train":
+            if n_anchors < m_target:
+                idx = np.random.choice(n_anchors, size=m_target, replace=True)
+            else:
+                idx = np.random.choice(n_anchors, size=m_target, replace=False)
+            selected_coords = valid_anchors[idx]
+        else:
+            max_eval = min(n_anchors, max_patches_eval)
+            idx = np.linspace(0, n_anchors - 1, max_eval).astype(int)
+            selected_coords = valid_anchors[idx]
+
+        patches = []
+        for y0, x0 in selected_coords:
+            y1, x1 = min(y0 + p, h), min(x0 + p, w)
+            patch = img_np[y0:y1, x0:x1]
+            if patch.shape[0] < p or patch.shape[1] < p:
+                pad_h = max(0, p - patch.shape[0])
+                pad_w = max(0, p - patch.shape[1])
+                patch = np.pad(patch, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
+            patches.append(patch)
+
+        patches_np = np.stack(patches, axis=0)
+        tensor_patches = torch.from_numpy(patches_np).permute(0, 3, 1, 2).contiguous()
+        if return_anchors:
+            return tensor_patches, np.asarray(selected_coords, dtype=np.int32)
+        return tensor_patches
+
+    # On-the-fly calculation if no anchors are provided
+    if fov_mask is None:
+        fov_mask = compute_fov_mask(img_np)
+
+    anchors = compute_valid_anchors(
+        img_shape=(h, w),
+        fov_mask=fov_mask,
+        patch_size=patch_size,
+        stride=stride,
+        fov_thresh=fov_thresh,
+    )
+
+    return extract_mil_patches_sliding(
+        img_np=img_np,
+        fov_mask=fov_mask,
+        patch_size=patch_size,
+        stride=stride,
+        fov_thresh=fov_thresh,
+        mode=mode,
+        num_sample=num_sample,
+        max_patches_eval=max_patches_eval,
+        valid_anchors=anchors,
+        return_anchors=return_anchors,
+    )
+
+
+def compute_foreground_ratio(patch_mask: np.ndarray) -> float:
+    """Computes the foreground fraction of a patch mask."""
+    if patch_mask.size == 0:
+        return 0.0
+    return float(np.mean(patch_mask > 0))
+
+
+def filter_foreground_patches(
+    patches: np.ndarray,
+    fov_mask: np.ndarray,
+    anchors: np.ndarray,
+    patch_size: int = 128,
+    min_ratio: float = 0.5,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Filters patches according to their foreground ratio within the FOV mask."""
+    valid_indices = []
+    for i, (y0, x0) in enumerate(anchors):
+        patch_m = fov_mask[y0 : y0 + patch_size, x0 : x0 + patch_size]
+        if compute_foreground_ratio(patch_m) >= min_ratio:
+            valid_indices.append(i)
+    if not valid_indices:
+        return patches, anchors
+    idx = np.array(valid_indices)
+    return patches[idx], anchors[idx]
+
+
+class ForegroundPatchCache:
+    """In-memory or on-disk cache for computed patch anchor coordinates."""
+
+    def __init__(self, cache_dir: Optional[Union[str, Path]] = None) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        if self.cache_dir:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._memory_cache = {}
+
+    def get(self, image_id: str) -> Optional[np.ndarray]:
+        """Retrieves cached anchors for an image ID."""
+        if image_id in self._memory_cache:
+            return self._memory_cache[image_id]
+        if self.cache_dir:
+            p = self.cache_dir / f"{image_id}_anchors.npy"
+            if p.exists():
+                arr = np.load(p)
+                self._memory_cache[image_id] = arr
+                return arr
+        return None
+
+    def set(self, image_id: str, anchors: np.ndarray) -> None:
+        """Stores anchors for an image ID."""
+        self._memory_cache[image_id] = anchors
+        if self.cache_dir:
+            p = self.cache_dir / f"{image_id}_anchors.npy"
+            np.save(p, anchors)
+
+# %% [markdown]
+# ### Embedded `data.preprocessing`
+
+# %%
+"""Fundus image preprocessing: circular ROI cropping and green channel enhancement."""
+
+
+def crop_fundus_roi(
+    img: np.ndarray,
+    tolerance: int = 7,
+) -> np.ndarray:
+    """Automatically removes non-diagnostic black borders surrounding the retinal aperture.
+
+    Args:
+        img: Input image array in BGR or RGB format (H, W, 3) or grayscale (H, W).
+        tolerance: Pixel intensity threshold below which pixels are treated as black background.
+
+    Returns:
+        Cropped image array bounded tightly around the retinal area.
+    """
+    if img is None or img.size == 0:
+        return img
+
+    if img.ndim == 3:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = img
+
+    mask = gray > tolerance
+    if not np.any(mask):
+        return img
+
+    row_mask = np.any(mask, axis=1)
+    col_mask = np.any(mask, axis=0)
+    ymin, ymax = np.where(row_mask)[0][[0, -1]]
+    xmin, xmax = np.where(col_mask)[0][[0, -1]]
+
+    cropped = img[ymin : ymax + 1, xmin : xmax + 1]
+    return cropped if cropped.size > 0 else img
+
+
+def extract_green_channel(
+    img: np.ndarray,
+    as_three_channel: bool = False,
+) -> np.ndarray:
+    """Extracts the green channel (index 1 in RGB) offering highest vascular/lesion contrast.
+
+    Args:
+        img: Image array of shape (H, W, 3).
+        as_three_channel: If True, replicates green channel across all 3 channels.
+
+    Returns:
+        Green channel array (H, W) or (H, W, 3).
+    """
+    if img is None or img.ndim != 3:
+        return img
+
+    green = img[:, :, 1]
+    if as_three_channel:
+        return np.stack([green, green, green], axis=-1)
+    return green
+
+
+def apply_green_channel_ablation(
+    img_rgb: np.ndarray,
+    ablation_mode: str = "ben_graham_green",
+) -> np.ndarray:
+    """Applies fundus image preprocessing ablations centered on the green channel.
+
+    Modes:
+        - 'ben_graham_green': Gaussian background subtraction on bilateral-denoised green channel.
+        - 'clahe_green': Contrast Limited Adaptive Histogram Equalization.
+        - 'raw_green' (or fallback): Replicates raw green channel across 3 channels.
+
+    Args:
+        img_rgb: Input RGB image array of shape (H, W, 3).
+        ablation_mode: 'ben_graham_green', 'clahe_green', or 'raw_green'.
+
+    Returns:
+        Processed 3-channel RGB image array of shape (H, W, 3).
+    """
+    bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+    denoised = cv2.bilateralFilter(bgr, d=9, sigmaColor=75, sigmaSpace=75)
+    b, g, r = cv2.split(denoised)
+
+    if ablation_mode == "ben_graham_green":
+        blurred = cv2.GaussianBlur(g, (0, 0), 30)
+        adjusted = cv2.addWeighted(g, 4, blurred, -4, 128)
+        processed = cv2.merge([adjusted, adjusted, adjusted])
+    elif ablation_mode == "clahe_green":
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced_g = clahe.apply(g)
+        processed = cv2.merge([enhanced_g, enhanced_g, enhanced_g])
+    else:
+        processed = cv2.merge([g, g, g])
+
+    return cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
+
+
+def apply_ben_graham_enhancement(img_rgb: np.ndarray, sigma: int = 30) -> np.ndarray:
+    """Applies classic Ben Graham Gaussian subtraction on RGB or green channel."""
+    return apply_green_channel_ablation(img_rgb, ablation_mode="ben_graham_green")
+
+
+def apply_clahe(img: np.ndarray, clip_limit: float = 2.0, tile_grid_size: Tuple[int, int] = (8, 8)) -> np.ndarray:
+    """Applies Contrast Limited Adaptive Histogram Equalization."""
+    if img.ndim == 2:
+        clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
+        return clahe.apply(img)
+    return apply_green_channel_ablation(img, ablation_mode="clahe_green")
+
+# %% [markdown]
+# ### Embedded `data.transforms`
+
+# %%
+"""Augmentation and transformation pipelines for global and local patch streams."""
+
+
+def get_global_augmentations(img_size: int = 512, is_train: bool = True) -> A.Compose:
+    """Constructs the Albumentations transformation pipeline for the Global Context branch.
+
+    Args:
+        img_size: Target spatial resolution (width and height) in pixels.
+        is_train: If True, applies randomized spatial and photometric augmentations;
+            otherwise, applies deterministic bilinear resize only.
+
+    Returns:
+        Albumentations Compose transform pipeline.
+    """
+    if is_train:
+        return A.Compose(
+            [
+                A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+                A.HorizontalFlip(p=0.5),
+                A.VerticalFlip(p=0.5),
+                A.RandomRotate90(p=0.5),
+                A.Affine(
+                    scale=(0.9, 1.1),
+                    translate_percent=(-0.05, 0.05),
+                    rotate=(-30, 30),
+                    p=0.5,
+                    border_mode=cv2.BORDER_CONSTANT,
+                ),
+                A.RandomBrightnessContrast(
+                    brightness_limit=0.10,
+                    contrast_limit=0.10,
+                    p=0.5,
+                ),
+            ]
+        )
+
+    return A.Compose(
+        [
+            A.Resize(height=img_size, width=img_size, interpolation=cv2.INTER_LINEAR),
+        ]
+    )
+
+
+def get_patch_augmentations(patch_size: int = 128, is_train: bool = True) -> Optional[A.Compose]:
+    """Constructs patch-level augmentations preserving micro-lesion morphological details."""
+    if not is_train:
+        return None
+
+    return A.Compose(
+        [
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            A.RandomRotate90(p=0.5),
+        ]
+    )
+
+
+def get_eval_transforms(img_size: int = 512) -> A.Compose:
+    """Returns deterministic evaluation transforms for global image."""
+    return get_global_augmentations(img_size=img_size, is_train=False)
+
+
+class Denormalize:
+    """Inverts ImageNet normalization for visualization."""
+
+    def __init__(
+        self,
+        mean: Tuple[float, float, float] = (0.485, 0.456, 0.406),
+        std: Tuple[float, float, float] = (0.229, 0.224, 0.225),
+    ) -> None:
+        self.mean = np.array(mean, dtype=np.float32)
+        self.std = np.array(std, dtype=np.float32)
+
+    def __call__(self, tensor_or_img: np.ndarray) -> np.ndarray:
+        """Denormalizes an image array from [-mean/std] back to [0, 255]."""
+        img = tensor_or_img * self.std + self.mean
+        img = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+        return img
+
+
+class DualBranchTransform:
+    """Applies combined global and patch branch transformations."""
+
+    def __init__(self, global_size: int = 512, patch_size: int = 128, is_train: bool = True) -> None:
+        self.global_transform = get_global_augmentations(img_size=global_size, is_train=is_train)
+        self.patch_transform = get_patch_augmentations(patch_size=patch_size, is_train=is_train)
+
+    def transform_global(self, img: np.ndarray) -> np.ndarray:
+        return self.global_transform(image=img)["image"]
+
+    def transform_patch(self, patch: np.ndarray) -> np.ndarray:
+        if self.patch_transform is not None:
+            return self.patch_transform(image=patch)["image"]
+        return patch
+
+# %% [markdown]
+# ### Embedded `utils.logging`
+
+# %%
+"""Structured logging utilities for research experiments."""
+
+
+def get_logger(name: str = "dr_eval", log_file: Optional[Path] = None, level: int = logging.INFO) -> logging.Logger:
+    """Return a configured logger printing to stdout and optionally to a log file.
+
+    Args:
+        name: Name of the logger.
+        log_file: Optional path to write log output.
+        level: Logging level (e.g., logging.INFO).
+    """
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+
+    # Avoid duplicate handlers if already configured
+    if logger.handlers:
+        return logger
+
+    formatter = logging.Formatter(
+        "[%(asctime)s] [%(levelname)s] [%(name)s]: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(level)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    if log_file:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(str(log_file), mode="a", encoding="utf-8")
+        file_handler.setLevel(level)
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+
+    return logger
+
+# %% [markdown]
+# ### Embedded `data.datasets`
+
+# %%
+"""PyTorch Dataset implementations for dual-branch multi-scale diabetic retinopathy models."""
+
+
+logger = get_logger(__name__)
+
+
+class FundusDualBranchDataset(Dataset):
+    """PyTorch Dataset serving the multi-scale dual-branch architecture.
+
+    Features:
+        - Stream 1: Global Context whole-image resized to img_size x img_size with spatial/photometric augmentations.
+        - Stream 2: Native-resolution sliding-window patches extracted around valid retinal FOV anchors.
+        - Fast in-memory list-of-dict records for O(1) indexing.
+        - High-throughput uint8 tensor return to minimize IPC Shared Memory bandwidth.
+    """
+
+    def __init__(
+        self,
+        records: Union[List[MasterFundusRecord], pd.DataFrame, str, Path],
+        img_size: int = 512,
+        patch_size: int = 128,
+        stride: int = 96,
+        split: str = "train",
+        ablation_mode: str = "ben_graham_green",
+        cache_dir: Optional[str] = None,
+        num_patches_train: int = 64,
+        max_patches_eval: int = 256,
+    ) -> None:
+        super().__init__()
+        self.img_size = img_size
+        self.patch_size = patch_size
+        self.stride = stride
+        self.split = split
+        self.is_train = split.lower() == "train"
+        self.ablation_mode = ablation_mode
+        self.cache_dir = cache_dir
+        self.num_patches_train = num_patches_train
+        self.max_patches_eval = max_patches_eval
+
+        # Normalize records into a list of dictionaries
+        if isinstance(records, (str, Path)):
+            p = Path(records)
+            if not p.exists():
+                raise FileNotFoundError(f"Metadata file not found: {p}")
+            df = pd.read_csv(p)
+            self.records = df.to_dict("records")
+        elif isinstance(records, pd.DataFrame):
+            self.records = records.to_dict("records")
+        elif isinstance(records, list):
+            self.records = [r.to_dict() if hasattr(r, "to_dict") else r for r in records]
+        else:
+            raise TypeError(f"Unsupported records type: {type(records)}")
+
+        self.global_transform = get_global_augmentations(img_size=img_size, is_train=self.is_train)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        row = self.records[idx]
+        label = int(row.get("diagnosis", 0))
+        image_id = str(row.get("image_id", idx))
+        patient_id = str(row.get("patient_id", f"unknown::{image_id}"))
+        dataset_key = str(row.get("dataset_key", "default"))
+
+        # Resolve image filepath
+        img_path = str(row.get("native_path", row.get("raw_full_path", "")))
+
+        # Load image via OpenCV
+        img_rgb = None
+        if img_path and Path(img_path).exists():
+            bgr = cv2.imread(img_path)
+            if bgr is not None:
+                img_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+        if img_rgb is None:
+            raise FileNotFoundError(f"Cannot decode fundus image {image_id}: {img_path}")
+
+        # 1. Morphological FOV mask on RAW image
+        fov_mask = compute_fov_mask(img_rgb)
+
+        # 2. Green channel enhancement / Ben Graham normalization
+        processed_rgb = apply_green_channel_ablation(img_rgb, ablation_mode=self.ablation_mode)
+
+        # 3. Stream 1: Global Context (Resize + Augmentations)
+        augmented = self.global_transform(image=processed_rgb)
+        global_u8 = augmented["image"] if isinstance(augmented, dict) else augmented
+        global_tensor = torch.from_numpy(global_u8).permute(2, 0, 1).contiguous()
+
+        # 4. Stream 2: Local MIL Patches
+        patches_tensor, selected_anchors = extract_mil_patches_sliding(
+            img_np=processed_rgb,
+            fov_mask=fov_mask,
+            patch_size=self.patch_size,
+            stride=self.stride,
+            mode=self.split,
+            num_sample=self.num_patches_train,
+            max_patches_eval=self.max_patches_eval,
+            return_anchors=True,
+        )
+
+        k_patches = patches_tensor.shape[0]
+        patch_mask = torch.ones(k_patches, dtype=torch.bool)
+
+        return {
+            "global_img": global_tensor,
+            "local_patches": patches_tensor,
+            "patch_mask": patch_mask,
+            "patch_coords": torch.from_numpy(selected_anchors),
+            "label": torch.tensor(label, dtype=torch.long),
+            "image_id": image_id,
+            "patient_id": patient_id,
+            "dataset_key": dataset_key,
+        }
+
+# %% [markdown]
+# ### Embedded `experiments.mlwa.runner_utils`
 
 # %%
 """Shared Colab/local dataset, smoke-fixture, and workflow runner helpers for 06-15 scripts."""
-
-
-import hashlib
-import json
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-import numpy as np
-import pandas as pd
-import torch
-from torch.utils.data import DataLoader, Dataset
 
 
 class SyntheticDRDataset(Dataset):
@@ -6337,15 +7089,1043 @@ def run_real_dataloader_sanity_check(
         )
     return {"status": "SANITY_OK", "folds_checked": list(folds), "batches": reports}
 
+
+def get_vcpu_count() -> int:
+    """Return effective vCPU count, honoring Linux cgroup CPU quota when present."""
+    host_cpus = int(os.cpu_count() or 1)
+    if platform.system().lower() == "linux":
+        try:
+            cg2 = Path("/sys/fs/cgroup/cpu.max")
+            if cg2.is_file():
+                parts = cg2.read_text(encoding="utf-8").strip().split()
+                if len(parts) == 2 and parts[0] != "max":
+                    quota = int(parts[0])
+                    period = max(1, int(parts[1]))
+                    if quota > 0:
+                        return max(1, min(host_cpus, int(round(quota / float(period)))))
+            q_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+            p_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+            if q_p.is_file() and p_p.is_file():
+                quota = int(q_p.read_text(encoding="utf-8").strip())
+                period = max(1, int(p_p.read_text(encoding="utf-8").strip()))
+                if quota > 0:
+                    return max(1, min(host_cpus, int(round(quota / float(period)))))
+        except Exception:
+            pass
+    return host_cpus
+
+
+def _read_linux_proc_stat_totals() -> Optional[Tuple[int, int]]:
+    try:
+        line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+        parts = [int(x) for x in line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        return idle, total
+    except Exception:
+        return None
+
+
+def _read_windows_system_times() -> Optional[Tuple[int, int]]:
+    try:
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        def _ft_to_int(ft: _FILETIME) -> int:
+            return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+        k32 = ctypes.windll.kernel32
+        k32.GetSystemTimes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        k32.GetSystemTimes.restype = ctypes.c_int
+        ft_idle, ft_kernel, ft_user = _FILETIME(), _FILETIME(), _FILETIME()
+        ok = k32.GetSystemTimes(ctypes.byref(ft_idle), ctypes.byref(ft_kernel), ctypes.byref(ft_user))
+        if not ok:
+            return None
+        idle = _ft_to_int(ft_idle)
+        total = _ft_to_int(ft_kernel) + _ft_to_int(ft_user)
+        return idle, total
+    except Exception:
+        return None
+
+
+def sample_cpu_utilization_percent(interval_sec: float = 0.05) -> Dict[str, Any]:
+    """Sample host CPU utilization percentage using stdlib/ctypes with zero extra dependencies."""
+    vcpus = get_vcpu_count()
+    sys_name = platform.system().lower()
+    sleep_s = max(0.01, float(interval_sec))
+    if sys_name == "linux":
+        s1 = _read_linux_proc_stat_totals()
+        time.sleep(sleep_s)
+        s2 = _read_linux_proc_stat_totals()
+        if s1 is not None and s2 is not None and s2[1] > s1[1]:
+            d_idle = max(0, s2[0] - s1[0])
+            d_tot = s2[1] - s1[1]
+            pct = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / float(d_tot)))))
+            return {"vcpu_count": vcpus, "cpu_util_percent": round(pct, 2), "method": "linux_proc_stat"}
+    elif sys_name == "windows":
+        s1 = _read_windows_system_times()
+        time.sleep(sleep_s)
+        s2 = _read_windows_system_times()
+        if s1 is not None and s2 is not None and s2[1] > s1[1]:
+            d_idle = max(0, s2[0] - s1[0])
+            d_tot = s2[1] - s1[1]
+            pct = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / float(d_tot)))))
+            return {"vcpu_count": vcpus, "cpu_util_percent": round(pct, 2), "method": "windows_get_system_times"}
+    return {"vcpu_count": vcpus, "cpu_util_percent": None, "method": "unavailable"}
+
+
+def _linux_pid_rss_mb(pid: int) -> float:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                kb = int(line.split()[1])
+                return kb / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _linux_process_tree_pids(root_pid: int) -> List[int]:
+    seen: List[int] = [root_pid]
+    frontier: List[int] = [root_pid]
+    for _ in range(64):
+        if not frontier:
+            break
+        nxt: List[int] = []
+        for pid in frontier:
+            task_dir = Path(f"/proc/{pid}/task")
+            if not task_dir.is_dir():
+                continue
+            for tid_dir in task_dir.iterdir():
+                ch_file = tid_dir / "children"
+                if ch_file.is_file():
+                    try:
+                        for tok in ch_file.read_text(encoding="utf-8").split():
+                            cpid = int(tok)
+                            if cpid not in seen:
+                                seen.append(cpid)
+                                nxt.append(cpid)
+                    except Exception:
+                        pass
+        frontier = nxt
+    return seen
+
+
+def sample_host_ram_mb() -> Dict[str, Any]:
+    """Return process RSS, process-tree RSS, and host system RAM metrics in MB."""
+    sys_name = platform.system().lower()
+    pid = os.getpid()
+    if sys_name == "linux":
+        proc_rss = _linux_pid_rss_mb(pid)
+        tree_pids = _linux_process_tree_pids(pid)
+        tree_rss = sum(_linux_pid_rss_mb(p) for p in tree_pids)
+        tot_mb: Optional[float] = None
+        avail_mb: Optional[float] = None
+        used_mb: Optional[float] = None
+        try:
+            kv: Dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                parts = line.split(":")
+                if len(parts) == 2:
+                    kv[parts[0].strip()] = int(parts[1].strip().split()[0])
+            if "MemTotal" in kv:
+                tot_mb = kv["MemTotal"] / 1024.0
+            if "MemAvailable" in kv:
+                avail_mb = kv["MemAvailable"] / 1024.0
+            if tot_mb is not None and avail_mb is not None:
+                used_mb = max(0.0, tot_mb - avail_mb)
+        except Exception:
+            pass
+        return {
+            "process_rss_mb": round(proc_rss, 2),
+            "process_tree_rss_mb": round(max(proc_rss, tree_rss), 2),
+            "process_tree_count": len(tree_pids),
+            "system_ram_used_mb": round(used_mb, 2) if used_mb is not None else None,
+            "system_ram_total_mb": round(tot_mb, 2) if tot_mb is not None else None,
+            "system_ram_available_mb": round(avail_mb, 2) if avail_mb is not None else None,
+        }
+    if sys_name == "windows":
+        proc_rss = 0.0
+        tot_mb = None
+        avail_mb = None
+        used_mb = None
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                proc_rss = float(pmc.WorkingSetSize) / (1024.0 * 1024.0)
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+            k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+            ms = _MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                tot_mb = float(ms.ullTotalPhys) / (1024.0 * 1024.0)
+                avail_mb = float(ms.ullAvailPhys) / (1024.0 * 1024.0)
+                used_mb = max(0.0, tot_mb - avail_mb)
+        except Exception:
+            pass
+        return {
+            "process_rss_mb": round(proc_rss, 2),
+            "process_tree_rss_mb": round(proc_rss, 2),
+            "process_tree_count": 1,
+            "system_ram_used_mb": round(used_mb, 2) if used_mb is not None else None,
+            "system_ram_total_mb": round(tot_mb, 2) if tot_mb is not None else None,
+            "system_ram_available_mb": round(avail_mb, 2) if avail_mb is not None else None,
+        }
+    return {
+        "process_rss_mb": 0.0,
+        "process_tree_rss_mb": 0.0,
+        "process_tree_count": 1,
+        "system_ram_used_mb": None,
+        "system_ram_total_mb": None,
+        "system_ram_available_mb": None,
+    }
+
+
+def query_gpu_telemetry() -> Dict[str, Any]:
+    """Query CUDA peak memory and best-effort nvidia-smi GPU utilization percent."""
+    cuda_ok = bool(torch.cuda.is_available())
+    gpu_name = torch.cuda.get_device_name(0) if cuda_ok else None
+    alloc_peak = float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)) if cuda_ok else None
+    res_peak = float(torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)) if cuda_ok else None
+    gpu_util: Optional[float] = None
+    mem_used: Optional[float] = None
+    mem_total: Optional[float] = None
+    method = "torch_cuda_only" if cuda_ok else "no_cuda"
+    if cuda_ok:
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            first = out.splitlines()[0] if out else ""
+            parts = [p.strip() for p in first.split(",")]
+            if len(parts) >= 3:
+                gpu_util = float(parts[0])
+                mem_used = float(parts[1])
+                mem_total = float(parts[2])
+                method = "torch_cuda_and_nvidia_smi"
+        except Exception:
+            pass
+    return {
+        "cuda_available": cuda_ok,
+        "gpu_name": gpu_name,
+        "gpu_util_percent": round(gpu_util, 2) if gpu_util is not None else None,
+        "gpu_mem_used_mb": round(mem_used, 2) if mem_used is not None else None,
+        "gpu_mem_total_mb": round(mem_total, 2) if mem_total is not None else None,
+        "torch_allocated_peak_mb": round(alloc_peak, 2) if alloc_peak is not None else None,
+        "torch_reserved_peak_mb": round(res_peak, 2) if res_peak is not None else None,
+        "query_method": method,
+    }
+
+
+def estimate_unit_storage_mb(
+    arch_id: str,
+    n_epochs: int = 30,
+    n_val_images: int = 8000,
+    n_target_images: int = 10000,
+    feature_dim: int = 512,
+) -> Dict[str, Any]:
+    """Deterministic analytical storage estimate per completed training unit (in MB)."""
+    params_m = 24.6 if arch_id == "global_resnet50_v1" else 52.0
+    ckpt_best_mb = params_m * 4.0
+    ckpt_last_mb = params_m * 12.0
+    val_epochs_mb = (max(1, int(n_epochs)) * max(1, int(n_val_images)) * 140.0) / (1024.0 * 1024.0)
+    z_cache_mb = ((max(1, int(n_val_images)) + max(1, int(n_target_images))) * int(feature_dim) * 4.0) / (1024.0 * 1024.0)
+    final_preds_mb = ((max(1, int(n_val_images)) + max(1, int(n_target_images))) * 180.0) / (1024.0 * 1024.0)
+    provenance_mb = 1.0
+    total_mb = ckpt_best_mb + ckpt_last_mb + val_epochs_mb + z_cache_mb + final_preds_mb + provenance_mb
+    return {
+        "arch_id": arch_id,
+        "checkpoint_best_mb": round(ckpt_best_mb, 2),
+        "checkpoint_last_mb": round(ckpt_last_mb, 2),
+        "source_val_epochs_mb": round(val_epochs_mb, 2),
+        "feature_cache_z_mb": round(z_cache_mb, 2),
+        "final_predictions_mb": round(final_preds_mb, 2),
+        "provenance_json_mb": round(provenance_mb, 2),
+        "estimated_unit_storage_mb": round(total_mb, 2),
+        "estimation_basis": "analytical_formula_pending_measured_serialization",
+    }
+
+
+def build_diagnostic_sweep_configs(
+    base_cfg: JournalExperimentConfig,
+    sweep_pairs: Sequence[Tuple[int, int]],
+) -> List[Dict[str, Any]]:
+    """Build non-mutating diagnostic (batch_size, num_workers) sweep configs from a production config."""
+    out: List[Dict[str, Any]] = []
+    for bs, nw in sweep_pairs:
+        bs_i = int(bs)
+        nw_i = int(nw)
+        if bs_i <= 0 or nw_i < 0:
+            raise ValueError(f"Invalid diagnostic sweep pair (batch_size={bs_i}, num_workers={nw_i}).")
+        cloned_train = replace(base_cfg.training, batch_size=bs_i)
+        cloned_cfg = replace(
+            base_cfg,
+            run_id=f"{base_cfg.run_id}__diag_bs{bs_i}_nw{nw_i}",
+            training=cloned_train,
+            is_test_only=True,
+        )
+        cloned_cfg.validate()
+        out.append(
+            {
+                "batch_size": bs_i,
+                "num_workers": nw_i,
+                "config": cloned_cfg,
+                "diagnostic_only": True,
+                "production_batch_size": int(base_cfg.training.batch_size),
+            }
+        )
+    return out
+
 # %% [markdown]
-# ## Experiment Workflow & Entry Points
+# ## Experiment Workflow & Archive/P0 Integration
 
 # %%
-import argparse
-import json
-from typing import Dict, List, Optional, Sequence
+VARIANT_NAMES: Dict[str, str] = {
+    'V2': 'V2_PlusGlobalContext_H2',
+    'V3': 'V3_PlusOrdinalHead_H3_Champion',
+}
+COHORTS: List[str] = list(COHORT_ORDER)
 
-import torch
+
+def stage_archive(
+    source: Any,
+    workspace: Any,
+    *,
+    stage_dir_to_ssd: bool = STAGE_DRIVE_DIR_TO_SSD,
+    show_progress: bool = SHOW_PROGRESS,
+) -> Path:
+    """Notebook 00-compatible alias wrapping safe archive/directory staging."""
+    if source is None:
+        raise FileNotFoundError('Asset source path is None.')
+    return stage_archive_safe(
+        Path(source),
+        Path(workspace),
+        stage_dir_to_ssd=stage_dir_to_ssd,
+        show_progress=show_progress,
+    )
+
+# %%
+def resolve_training_assets(
+    runtime_cfg: Dict[str, Any],
+    folds: Sequence[int],
+) -> Tuple[Optional[Path], Optional[Path], Dict[str, Any]]:
+    """Stage Notebook 00-compatible archives/folders under WORK/archives and verify LODO manifests."""
+    t_stage0 = time.perf_counter()
+    ws = Path(runtime_cfg['work'])
+    fold_src = Path(runtime_cfg['fold_source']) if runtime_cfg.get('fold_source') else None
+    img_src = Path(runtime_cfg['image_source']) if runtime_cfg.get('image_source') else None
+    manifest_ovr = Path(runtime_cfg['manifest_root_override']) if runtime_cfg.get('manifest_root_override') else None
+    image_ovr = Path(runtime_cfg['image_root_override']) if runtime_cfg.get('image_root_override') else None
+    patient_map = Path(runtime_cfg['patient_map']) if runtime_cfg.get('patient_map') else None
+
+    if manifest_ovr is None and (fold_src is None or not fold_src.exists()):
+        return None, None, {
+            'status': STATUS_PENDING_ASSETS,
+            'reason': f'Missing fold manifest source: {fold_src}',
+            'staging_seconds': time.perf_counter() - t_stage0,
+        }
+    if image_ovr is None and (img_src is None or not img_src.exists()):
+        return None, None, {
+            'status': STATUS_PENDING_ASSETS,
+            'reason': f'Missing image source: {img_src}',
+            'staging_seconds': time.perf_counter() - t_stage0,
+        }
+
+    resolved = resolve_assets(
+        fold_source=manifest_ovr if manifest_ovr is not None else fold_src,
+        image_source=image_ovr if image_ovr is not None else img_src,
+        workspace=ws,
+        manifest_root_override=manifest_ovr,
+        image_root_override=image_ovr,
+        patient_map=patient_map,
+        stage_dir_to_ssd=bool(STAGE_DRIVE_DIR_TO_SSD),
+        folds=folds,
+        show_progress=bool(SHOW_PROGRESS),
+    )
+    resolved['staging_seconds'] = time.perf_counter() - t_stage0
+    return Path(resolved['manifest_root']), Path(resolved['images_root']), resolved
+
+
+def run_heldout_target_inference_for_unit(
+    cfg: JournalExperimentConfig,
+    te_loader: DataLoader,
+    unit_dir: Path,
+    target_manifest_sha256: str,
+    code_sha256: str,
+    plan_sha256: str,
+    device: str,
+) -> Dict[str, Any]:
+    """Restore source-selected best checkpoint and run held-out target inference strictly post-selection."""
+    tgt_dir = Path(unit_dir) / 'target'
+    tgt_complete = tgt_dir / 'COMPLETE.json'
+    if tgt_complete.is_file():
+        old_meta = json.loads(tgt_complete.read_text(encoding='utf-8'))
+        all_ok = all(
+            (tgt_dir / rel).is_file() and sha256_file(tgt_dir / rel) == dig
+            for rel, dig in old_meta.get('files', {}).items()
+        )
+        if all_ok:
+            return old_meta
+
+    best_ckpt = Path(unit_dir) / 'checkpoint_best.pth'
+    params_path = Path(unit_dir) / 'checkpoint_params.json'
+    if not best_ckpt.is_file() or not params_path.is_file():
+        raise FileNotFoundError(f'Missing source-selected best checkpoint/params in {unit_dir}')
+
+    params = json.loads(params_path.read_text(encoding='utf-8'))
+    best_epoch = int(params['best_epoch'])
+    best_ckpt_sha = sha256_file(best_ckpt)
+    if best_ckpt_sha != params['checkpoint_sha256']:
+        raise ValueError(f'checkpoint_best.pth SHA-256 mismatch in {unit_dir}')
+
+    eval_model = JournalGradingModel(cfg.model).to(device)
+    try:
+        load_trusted_checkpoint(best_ckpt, model=eval_model, device=device, weights_only_if_eval=True)
+        eval_model.eval()
+        tgt_df, tgt_z = predict_split(
+            eval_model,
+            te_loader,
+            cfg,
+            'target',
+            best_epoch,
+            best_ckpt_sha,
+            target_manifest_sha256,
+            code_sha256,
+            plan_sha256,
+            out_dir=tgt_dir,
+            cache_features=True,
+            device=device,
+            save_full_table=True,
+        )
+    finally:
+        eval_model.to('cpu')
+        del eval_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    pred_file = 'predictions.parquet' if (tgt_dir / 'predictions.parquet').is_file() else 'predictions.csv'
+    tgt_files = {
+        pred_file: sha256_file(tgt_dir / pred_file),
+        'z.npy': sha256_file(tgt_dir / 'z.npy'),
+        'z_manifest.json': sha256_file(tgt_dir / 'z_manifest.json'),
+    }
+    tgt_completion = {
+        'status': STATUS_TEST_ONLY if cfg.is_test_only else STATUS_COMPLETE,
+        'identity': {
+            'experiment': cfg.experiment,
+            'config_id': cfg.config_id,
+            'head_type': cfg.model.head_type,
+            'fold_id': int(cfg.fold_id),
+            'cohort': str(cfg.cohort),
+            'seed_train': int(cfg.seeds.seed_train),
+            'config_hash': cfg.config_hash(),
+        },
+        'split_role': 'target',
+        'n_samples': int(len(tgt_df)),
+        'best_epoch': best_epoch,
+        'best_checkpoint_sha256': best_ckpt_sha,
+        'target_manifest_sha256': target_manifest_sha256,
+        'image_keys_sha256': object_hash(tgt_df['image_key'].tolist()),
+        'files': tgt_files,
+    }
+    atomic_write_json(tgt_complete, tgt_completion)
+    return tgt_completion
+
+
+def run_single_unit_with_target_and_cleanup(
+    cfg: JournalExperimentConfig,
+    folds_dir: Path,
+    images_root: Path,
+    output_dir: Path,
+    plan_sha256: str,
+    device: str,
+    *,
+    patient_map: Optional[Path] = None,
+    num_workers: int = DATALOADER_NUM_WORKERS,
+    pin_memory: bool = PIN_MEMORY,
+) -> Dict[str, Any]:
+    """Train source-only with epoch resume, evaluate held-out target strictly post-selection, and free VRAM."""
+    tr_loader, va_loader, te_loader, nat_counts, hashes, gen = prepare_real_fold_loaders(
+        Path(folds_dir),
+        Path(images_root),
+        cfg,
+        num_workers=num_workers,
+        pin_memory=pin_memory and ('cuda' in str(device)),
+        patient_map=patient_map,
+    )
+    model = JournalGradingModel(cfg.model)
+    obj = JournalObjective(cfg.objective, natural_train_counts=nat_counts)
+    code_sha = str(globals().get('NOTEBOOK_CODE_SHA256') or get_code_identity())
+    unit_dir = Path(output_dir) / cfg.run_id / cfg.config_id / f'fold_{cfg.fold_id}_{cfg.cohort}' / f'seed_{cfg.seeds.seed_train}'
+    try:
+        initialize_shared_encoder_state(model, cfg.seeds.seed_train)
+        train_res = train_single_unit(
+            cfg=cfg,
+            model=model,
+            objective=obj,
+            source_train_loader=tr_loader,
+            source_val_loader=va_loader,
+            output_dir=Path(output_dir),
+            source_train_manifest_sha256=hashes['source_train'],
+            source_val_manifest_sha256=hashes['source_val'],
+            code_sha256=code_sha,
+            plan_sha256=plan_sha256,
+            device=device,
+            loader_generator=gen,
+        )
+    finally:
+        model.to('cpu')
+        del model, obj
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    tgt_res = run_heldout_target_inference_for_unit(
+        cfg=cfg,
+        te_loader=te_loader,
+        unit_dir=unit_dir,
+        target_manifest_sha256=hashes['target'],
+        code_sha256=code_sha,
+        plan_sha256=plan_sha256,
+        device=device,
+    )
+    del tr_loader, va_loader, te_loader, gen
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return {
+        'unit_dir': str(unit_dir),
+        'status': train_res.get('status'),
+        'best_epoch': train_res.get('best_epoch'),
+        'best_val_qwk': train_res.get('best_val_qwk'),
+        'target_samples': tgt_res.get('n_samples'),
+        'target_status': tgt_res.get('status'),
+    }
+
+
+def verify_benchmark_fold_extrema(
+    folds_dir: Path,
+    configured_folds: Sequence[int],
+    *,
+    patient_map: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Inspect natural source_train counts directly from LODO manifests to verify smallest and largest folds."""
+    fdir = Path(folds_dir)
+    all_tests_present = all(
+        (fdir / f'fold_{fid}_{cohort}_test.csv').is_file()
+        for fid, cohort in CANONICAL_FOLD_TO_COHORT.items()
+    )
+    fold_counts: Dict[str, Dict[str, Any]] = {}
+    errors: Dict[str, str] = {}
+    if all_tests_present:
+        for fid, cohort in CANONICAL_FOLD_TO_COHORT.items():
+            va_p = fdir / f'fold_{fid}_{cohort}_val.csv'
+            if not va_p.is_file():
+                continue
+            try:
+                nat_df, meta = build_natural_source_train(fdir, int(fid), patient_map=patient_map, images_root=None)
+                fold_counts[str(fid)] = {
+                    'fold_id': int(fid),
+                    'held_out_cohort': cohort,
+                    'n_train_natural': int(len(nat_df)),
+                    'n_source_val': int(meta['source_val_images']),
+                    'pool_images': int(meta['pool_images']),
+                }
+            except Exception as exc:
+                errors[str(fid)] = repr(exc)
+    else:
+        for fid, cohort in CANONICAL_FOLD_TO_COHORT.items():
+            tr_p = fdir / f'fold_{fid}_{cohort}_train.csv'
+            va_p = fdir / f'fold_{fid}_{cohort}_val.csv'
+            if tr_p.is_file() and va_p.is_file():
+                try:
+                    tr_df = read_manifest(tr_p, images_root=None, patient_map=patient_map, verify_files=False)
+                    va_df = read_manifest(va_p, images_root=None, patient_map=patient_map, verify_files=False)
+                    fold_counts[str(fid)] = {
+                        'fold_id': int(fid),
+                        'held_out_cohort': cohort,
+                        'n_train_natural': int(len(tr_df)),
+                        'n_source_val': int(len(va_df)),
+                        'pool_images': int(len(tr_df) + len(va_df)),
+                    }
+                except Exception as exc:
+                    errors[str(fid)] = repr(exc)
+
+    smallest_fid: Optional[int] = None
+    largest_fid: Optional[int] = None
+    if fold_counts:
+        min_item = min(fold_counts.values(), key=lambda r: (r['n_train_natural'], r['fold_id']))
+        max_item = max(fold_counts.values(), key=lambda r: (r['n_train_natural'], -r['fold_id']))
+        smallest_fid = int(min_item['fold_id'])
+        largest_fid = int(max_item['fold_id'])
+
+    cfg_set = {int(f) for f in configured_folds}
+    all_six_checked = len(fold_counts) == 6
+    return {
+        'folds_inspected_count': len(fold_counts),
+        'all_six_folds_checked': all_six_checked,
+        'smallest_fold_id': smallest_fid,
+        'largest_fold_id': largest_fid,
+        'smallest_cohort': CANONICAL_FOLD_TO_COHORT[smallest_fid] if smallest_fid is not None else None,
+        'largest_cohort': CANONICAL_FOLD_TO_COHORT[largest_fid] if largest_fid is not None else None,
+        'configured_folds': [int(f) for f in configured_folds],
+        'configured_includes_smallest': (smallest_fid in cfg_set) if smallest_fid is not None else False,
+        'configured_includes_largest': (largest_fid in cfg_set) if largest_fid is not None else False,
+        'matches_expected_4_and_1': bool(all_six_checked and smallest_fid == 4 and largest_fid == 1),
+        'fold_counts': fold_counts,
+        'errors': errors,
+    }
+
+
+def _update_mem_peaks(peaks: Dict[str, Any], snap: Dict[str, Any]) -> None:
+    if snap.get('main_rss_mb') is not None:
+        peaks['peak_main_rss_mb'] = max(float(peaks.get('peak_main_rss_mb') or 0.0), float(snap['main_rss_mb']))
+    if snap.get('process_tree_rss_mb') is not None:
+        peaks['peak_process_tree_rss_mb'] = max(float(peaks.get('peak_process_tree_rss_mb') or 0.0), float(snap['process_tree_rss_mb']))
+    if snap.get('system_ram_used_mb') is not None:
+        peaks['peak_system_ram_used_mb'] = max(float(peaks.get('peak_system_ram_used_mb') or 0.0), float(snap['system_ram_used_mb']))
+    if snap.get('total_system_ram_mb') is not None:
+        peaks['total_system_ram_mb'] = float(snap['total_system_ram_mb'])
+    if snap.get('process_lifetime_hwm_mb') is not None:
+        peaks['process_lifetime_hwm_mb'] = float(snap['process_lifetime_hwm_mb'])
+    peaks['max_worker_process_count'] = max(int(peaks.get('max_worker_process_count') or 0), int(snap.get('worker_process_count') or 0))
+    peaks['process_tree_tracked'] = bool(peaks.get('process_tree_tracked') or snap.get('process_tree_tracked'))
+
+
+def benchmark_source_unit(
+    cfg: JournalExperimentConfig,
+    folds_dir: Path,
+    images_root: Path,
+    output_dir: Path,
+    staging_seconds: float,
+    device: str,
+    *,
+    patient_map: Optional[Path] = None,
+    num_workers: int = DATALOADER_NUM_WORKERS,
+    pin_memory: bool = PIN_MEMORY,
+    warmup_steps: int = WARMUP_STEPS,
+    train_profile_steps: int = TRAIN_PROFILE_STEPS,
+    val_profile_steps: int = VAL_PROFILE_STEPS,
+    profile_epochs: Sequence[int] = (1,),
+) -> Dict[str, Any]:
+    """Bounded source-only GPU/CPU resource benchmark for cost comparison (never evaluates held-out target)."""
+    is_cuda = torch.cuda.is_available() and ('cuda' in str(device))
+    if not is_cuda and not globals().get('ALLOW_CPU_BENCHMARK_DIAGNOSTIC', False):
+        raise RuntimeError(
+            'resource_benchmark requires a CUDA GPU unless ALLOW_CPU_BENCHMARK_DIAGNOSTIC=True '
+            '(CPU smoke must never be extrapolated to GPU cost).'
+        )
+
+    tr_loader, va_loader, _, nat_counts, _, _ = prepare_real_fold_loaders(
+        Path(folds_dir),
+        Path(images_root),
+        cfg,
+        num_workers=num_workers,
+        pin_memory=pin_memory and is_cuda,
+        patient_map=patient_map,
+    )
+    n_train_full = int(len(tr_loader.dataset))
+    n_val_full = int(len(va_loader.dataset))
+    train_batches_full = int(len(tr_loader))
+    val_batches_full = int(len(va_loader))
+
+    total_vram_mb = float(torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 2)) if is_cuda else 0.0
+    gpu_name = torch.cuda.get_device_name(0) if is_cuda else 'CPU_DIAGNOSTIC_NOT_FOR_GPU_COST'
+
+    phase_reports: List[Dict[str, Any]] = []
+    out_dir = Path(output_dir).resolve()
+    _assert_drive_mounted_for_path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for epoch_idx in profile_epochs:
+        model = None
+        obj = None
+        opt = None
+        scaler = None
+        use_amp = (cfg.training.amp_mode != 'none') and is_cuda
+        amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+        use_scaler = use_amp and (amp_dtype == torch.float16)
+
+        if is_cuda:
+            torch.cuda.reset_peak_memory_stats(device)
+            torch.cuda.synchronize(device)
+
+        mem_peaks: Dict[str, Any] = {}
+        ram_start = _get_process_ram_mb()
+        _update_mem_peaks(mem_peaks, ram_start)
+
+        available = len(tr_loader)
+        total_steps = min(int(warmup_steps) + int(train_profile_steps), available) if available > 0 else 1
+        actual_warmup = min(int(warmup_steps), max(0, total_steps - 1))
+
+        data_times, comp_times, step_times = [], [], []
+        valid_patches, padded_patches = [], []
+        oom_info = None
+        phase_error = None
+        model_init_s = 0.0
+        ckpt_size_mb = 0.0
+        ckpt_save_s = 0.0
+        val_elapsed = 0.0
+        val_batches_run = 0
+        val_images_run = 0
+        measured_train_images = 0
+
+        try:
+            t_init0 = time.perf_counter()
+            model = JournalGradingModel(cfg.model).to(device)
+            initialize_shared_encoder_state(model, cfg.seeds.seed_train)
+            obj = JournalObjective(cfg.objective, natural_train_counts=nat_counts)
+            opt, _ = build_optimizer_and_scheduler(model, cfg)
+            scaler = torch.amp.GradScaler('cuda' if is_cuda else 'cpu', enabled=use_scaler)
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            model_init_s = time.perf_counter() - t_init0
+            _update_mem_peaks(mem_peaks, _get_process_ram_mb())
+
+            model.train()
+            t_d0 = time.perf_counter()
+            for step_i, batch in enumerate(tr_loader, start=1):
+                d_dt = time.perf_counter() - t_d0
+                if is_cuda:
+                    torch.cuda.synchronize(device)
+                t_c0 = time.perf_counter()
+
+                g_img = _normalize_batch_u8(batch['global_img'], device)
+                l_patches = _normalize_batch_u8(batch['local_patches'], device) if batch.get('local_patches') is not None else None
+                p_mask = batch.get('patch_mask')
+                if p_mask is not None:
+                    p_mask = p_mask.to(device)
+                if l_patches is not None:
+                    padded_patches.append(float(l_patches.shape[1]))
+                    valid_patches.append(float(p_mask.sum(dim=1).float().mean().item()) if p_mask is not None else float(l_patches.shape[1]))
+                targets = batch['label'].to(device).long()
+
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast('cuda' if is_cuda else 'cpu', dtype=amp_dtype, enabled=use_amp):
+                    out = model(g_img, local_patches=l_patches, patch_mask=p_mask)
+                    o_res = obj.compute(out, targets, epoch=int(epoch_idx))
+                    loss = o_res.total_loss
+
+                if use_scaler:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    if cfg.training.grad_clip > 0:
+                        nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    if cfg.training.grad_clip > 0:
+                        nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
+                    opt.step()
+
+                if is_cuda:
+                    torch.cuda.synchronize(device)
+                c_dt = time.perf_counter() - t_c0
+                _update_mem_peaks(mem_peaks, _get_process_ram_mb())
+                if step_i > actual_warmup:
+                    data_times.append(d_dt)
+                    comp_times.append(c_dt)
+                    step_times.append(d_dt + c_dt)
+                    measured_train_images += int(targets.size(0))
+                if step_i >= total_steps:
+                    break
+                t_d0 = time.perf_counter()
+
+            # Source-val inference benchmark
+            model.eval()
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            t_v0 = time.perf_counter()
+            with torch.no_grad():
+                for vb_i, batch in enumerate(va_loader, start=1):
+                    g_img = _normalize_batch_u8(batch['global_img'], device)
+                    l_patches = _normalize_batch_u8(batch['local_patches'], device) if batch.get('local_patches') is not None else None
+                    p_mask = batch.get('patch_mask')
+                    if p_mask is not None:
+                        p_mask = p_mask.to(device)
+                    with torch.amp.autocast('cuda' if is_cuda else 'cpu', dtype=amp_dtype, enabled=use_amp):
+                        _ = model(g_img, local_patches=l_patches, patch_mask=p_mask)
+                    val_batches_run = vb_i
+                    val_images_run += int(batch['label'].size(0))
+                    if vb_i >= int(val_profile_steps):
+                        break
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            val_elapsed = time.perf_counter() - t_v0
+            _update_mem_peaks(mem_peaks, _get_process_ram_mb())
+
+            # Measure checkpoint serialization time & size in work dir (not production)
+            tmp_ckpt = out_dir / f'_bench_ckpt_{cfg.config_id}_f{cfg.fold_id}_ep{epoch_idx}.tmp.pth'
+            t_s0 = time.perf_counter()
+            atomic_torch_save({'model_state_dict': {k: v.detach().cpu() for k, v in model.state_dict().items()}, 'optimizer_state_dict': opt.state_dict()}, tmp_ckpt)
+            ckpt_save_s = time.perf_counter() - t_s0
+            ckpt_size_mb = float(tmp_ckpt.stat().st_size / (1024.0 ** 2))
+            tmp_ckpt.unlink(missing_ok=True)
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or ('out of memory' in msg)
+            if is_oom:
+                oom_info = str(exc)
+            else:
+                phase_error = repr(exc)
+        finally:
+            peak_alloc = float(torch.cuda.max_memory_allocated(device) / (1024.0 ** 2)) if is_cuda else 0.0
+            peak_res = float(torch.cuda.max_memory_reserved(device) / (1024.0 ** 2)) if is_cuda else 0.0
+            ram_end = _get_process_ram_mb()
+            _update_mem_peaks(mem_peaks, ram_end)
+            if model is not None:
+                model.to('cpu')
+            del model, obj, opt, scaler
+            gc.collect()
+            if is_cuda:
+                torch.cuda.empty_cache()
+
+        phase_status = (
+            'CUDA_OOM' if oom_info
+            else ('FAILED' if phase_error else ('DIAGNOSTIC_CPU_ONLY' if not is_cuda else 'BENCHMARK_OK'))
+        )
+        mean_step = float(np.mean(step_times)) if step_times else 0.0
+        median_step = float(np.median(step_times)) if step_times else 0.0
+        p95_step = float(np.percentile(step_times, 95)) if step_times else 0.0
+        total_measured_train_s = float(sum(step_times))
+        train_img_per_s = float(measured_train_images / total_measured_train_s) if (total_measured_train_s > 0 and measured_train_images > 0) else 0.0
+        train_batch_per_s = float(len(step_times) / total_measured_train_s) if (total_measured_train_s > 0 and step_times) else 0.0
+        mean_val_batch = float(val_elapsed / max(1, val_batches_run)) if val_batches_run > 0 else 0.0
+        val_img_per_s = float(val_images_run / val_elapsed) if (val_elapsed > 0 and val_images_run > 0) else 0.0
+        val_batch_per_s = float(val_batches_run / val_elapsed) if (val_elapsed > 0 and val_batches_run > 0) else 0.0
+
+        proj_valid = bool(phase_status == 'BENCHMARK_OK' and len(step_times) > 0)
+        if proj_valid:
+            proj_train_epoch_s = mean_step * train_batches_full
+            proj_val_epoch_s = mean_val_batch * val_batches_full
+            proj_epoch_s: Optional[float] = float(proj_train_epoch_s + proj_val_epoch_s + ckpt_save_s)
+            proj_run_h: Optional[float] = float((proj_epoch_s * cfg.training.epochs) / 3600.0)
+            proj_excl_reason = None
+        else:
+            proj_epoch_s = None
+            proj_run_h = None
+            proj_excl_reason = phase_status if phase_status != 'BENCHMARK_OK' else 'NO_MEASURED_STEPS'
+
+        phase_reports.append({
+            'epoch_simulated': int(epoch_idx),
+            'active_qwk_weight': compute_qwk_weight(int(epoch_idx), cfg.objective),
+            'status': phase_status,
+            'oom_error': oom_info,
+            'error': phase_error,
+            'measured': {
+                'device': gpu_name,
+                'vcpu_count': int(get_vcpu_count()),
+                'cpu_util_percent': sample_cpu_utilization_percent(interval_sec=0.02).get('cpu_util_percent'),
+                'gpu_util_percent': query_gpu_telemetry().get('gpu_util_percent'),
+                'estimated_unit_storage_mb': estimate_unit_storage_mb(cfg.model.architecture_id, n_epochs=cfg.training.epochs).get('estimated_unit_storage_mb'),
+                'total_vram_mb': total_vram_mb,
+                'peak_vram_allocated_mb': peak_alloc,
+                'peak_vram_reserved_mb': peak_res,
+                'main_rss_start_mb': ram_start.get('main_rss_mb'),
+                'main_rss_end_mb': ram_end.get('main_rss_mb'),
+                'peak_main_rss_mb': mem_peaks.get('peak_main_rss_mb'),
+                'process_tree_rss_start_mb': ram_start.get('process_tree_rss_mb'),
+                'process_tree_rss_end_mb': ram_end.get('process_tree_rss_mb'),
+                'peak_process_tree_rss_mb': mem_peaks.get('peak_process_tree_rss_mb'),
+                'process_tree_tracked': bool(mem_peaks.get('process_tree_tracked')),
+                'max_worker_process_count': int(mem_peaks.get('max_worker_process_count') or 0),
+                'process_lifetime_hwm_mb': mem_peaks.get('process_lifetime_hwm_mb'),
+                'total_system_ram_mb': mem_peaks.get('total_system_ram_mb'),
+                'peak_system_ram_used_mb': mem_peaks.get('peak_system_ram_used_mb'),
+                'ram_rss_mb': ram_end.get('main_rss_mb'),
+                'ram_peak_mb': mem_peaks.get('peak_main_rss_mb'),
+                'dataloader_num_workers': int(num_workers),
+                'pin_memory': bool(pin_memory and is_cuda),
+                'amp_enabled': bool(use_amp),
+                'amp_dtype': str(amp_dtype) if use_amp else 'fp32',
+                'batch_size': int(cfg.training.batch_size),
+                'n_train_images_full': n_train_full,
+                'n_val_images_full': n_val_full,
+                'train_batches_per_epoch': train_batches_full,
+                'val_batches_per_epoch': val_batches_full,
+                'warmup_steps': actual_warmup,
+                'measured_train_steps': len(step_times),
+                'measured_train_images': measured_train_images,
+                'measured_val_steps': val_batches_run,
+                'measured_val_images': val_images_run,
+                'dataset_staging_seconds': float(staging_seconds),
+                'model_init_seconds': float(model_init_s),
+                'mean_data_seconds': float(np.mean(data_times)) if data_times else 0.0,
+                'mean_compute_seconds': float(np.mean(comp_times)) if comp_times else 0.0,
+                'mean_step_seconds': mean_step,
+                'median_step_seconds': median_step,
+                'p95_step_seconds': p95_step,
+                'train_images_per_sec': train_img_per_s,
+                'train_batches_per_sec': train_batch_per_s,
+                'val_profile_seconds': float(val_elapsed),
+                'mean_val_batch_seconds': mean_val_batch,
+                'val_images_per_sec': val_img_per_s,
+                'val_batches_per_sec': val_batch_per_s,
+                'mean_valid_patches_per_image': float(np.mean(valid_patches[actual_warmup:])) if len(valid_patches) > actual_warmup else 0.0,
+                'mean_padded_patches_per_image': float(np.mean(padded_patches[actual_warmup:])) if len(padded_patches) > actual_warmup else 0.0,
+                'checkpoint_size_mb': ckpt_size_mb,
+                'checkpoint_save_seconds': ckpt_save_s,
+            },
+            'projected': {
+                'is_projection': True,
+                'projection_valid': proj_valid,
+                'projection_excluded_reason': proj_excl_reason,
+                'epochs_projected': int(cfg.training.epochs),
+                'projected_epoch_seconds': proj_epoch_s,
+                'projected_single_run_hours': proj_run_h,
+            },
+        })
+
+    del tr_loader, va_loader
+    gc.collect()
+    return {
+        'config_id': cfg.config_id,
+        'fold_id': cfg.fold_id,
+        'cohort': cfg.cohort,
+        'seed_train': int(cfg.seeds.seed_train),
+        'use_qwk': bool(cfg.objective.use_qwk),
+        'natural_train_counts': nat_counts.tolist(),
+        'n_train_images_full': n_train_full,
+        'n_val_images_full': n_val_full,
+        'phases': phase_reports,
+    }
+
+
+def summarize_benchmark_campaign(
+    benchmarks: Sequence[Dict[str, Any]],
+    *,
+    expected_units: int,
+    total_campaign_units: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute strict benchmark status semantics and exclude OOM/failed/CPU-diagnostic phases from GPU projections."""
+    all_phases = [p for b in benchmarks for p in b.get('phases', [])]
+    status_counts: Dict[str, int] = {}
+    excluded: List[Dict[str, Any]] = []
+    valid_run_hours: List[float] = []
+    for b in benchmarks:
+        for p in b.get('phases', []):
+            st = str(p.get('status', 'FAILED'))
+            status_counts[st] = status_counts.get(st, 0) + 1
+            proj = p.get('projected', {})
+            if st == 'BENCHMARK_OK' and proj.get('projection_valid') and proj.get('projected_single_run_hours') is not None:
+                valid_run_hours.append(float(proj['projected_single_run_hours']))
+            else:
+                excluded.append({
+                    'config_id': b.get('config_id'),
+                    'fold_id': b.get('fold_id'),
+                    'epoch_simulated': p.get('epoch_simulated'),
+                    'status': st,
+                })
+
+    n_ok = status_counts.get('BENCHMARK_OK', 0)
+    n_oom = status_counts.get('CUDA_OOM', 0)
+    n_fail = status_counts.get('FAILED', 0)
+    n_cpu = status_counts.get('DIAGNOSTIC_CPU_ONLY', 0)
+    complete_units = sum(
+        1 for b in benchmarks
+        if b.get('phases') and all(p.get('status') == 'BENCHMARK_OK' for p in b.get('phases', []))
+    )
+
+    if expected_units <= 0 or len(all_phases) == 0:
+        overall_status = 'FAILED'
+    elif n_oom > 0 and n_ok == 0 and n_cpu == 0:
+        overall_status = 'CUDA_OOM'
+    elif n_fail > 0 and n_ok == 0 and n_oom == 0 and n_cpu == 0:
+        overall_status = 'FAILED'
+    elif n_oom > 0 or n_fail > 0 or n_cpu > 0 or len(benchmarks) < expected_units or complete_units < expected_units:
+        overall_status = 'RESOURCE_BENCHMARK_PARTIAL'
+    else:
+        overall_status = 'RESOURCE_BENCHMARK_COMPLETE'
+
+    proj_valid_campaign = bool(overall_status == 'RESOURCE_BENCHMARK_COMPLETE' and valid_run_hours)
+    mean_run_h = float(np.mean(valid_run_hours)) if valid_run_hours else None
+    est_total_gpu_h = (
+        float(mean_run_h * int(total_campaign_units))
+        if (proj_valid_campaign and mean_run_h is not None and total_campaign_units is not None)
+        else None
+    )
+    return {
+        'status': overall_status,
+        'completed_units': len(benchmarks),
+        'expected_units': int(expected_units),
+        'gpu_ok_units': complete_units,
+        'phase_status_counts': status_counts,
+        'campaign_projection': {
+            'projection_valid': proj_valid_campaign,
+            'valid_gpu_phase_count': len(valid_run_hours),
+            'excluded_phase_count': len(excluded),
+            'excluded_phases': excluded,
+            'mean_valid_single_run_hours': mean_run_h,
+            'total_campaign_units': total_campaign_units,
+            'estimated_total_gpu_hours': est_total_gpu_h,
+        },
+    }
+
+# %%
+# Notebook 07: E2 Controlled 2x2 Head x Objective Factorial Training (72 Units)
+
+def _fb_config_id(cell: str, arch_tier: str, default_cfg_id: str) -> str:
+    if arch_tier == 'fallback_global_resnet50':
+        fb_map = {
+            'A': 'E2_FB_A_softmax_ce',
+            'B': 'E2_FB_B_softmax_ce_qwk',
+            'C': 'E2_FB_C_clm_cloglog_nll',
+            'D': 'E2_FB_D_clm_cloglog_nll_qwk',
+        }
+        return fb_map[cell.strip().upper()]
+    return default_cfg_id
+
+
+def _e2_effective_output_root(base_out: Path, arch_tier: str, confirm_mode: bool) -> Tuple[Path, str]:
+    if confirm_mode:
+        return (Path(base_out) / 'fallback_confirmation').resolve(), 'e2_fallback_confirm_v1'
+    if arch_tier == 'fallback_global_resnet50':
+        return (Path(base_out) / 'fallback_global_resnet50').resolve(), 'e2_fallback_global_resnet50_v1'
+    return Path(base_out).resolve(), 'e2_factorial_v1'
 
 
 def list_e2_jobs(
@@ -6353,22 +8133,81 @@ def list_e2_jobs(
     folds: Sequence[int] = tuple(range(6)),
     seeds: Sequence[int] = (0, 1, 2),
     arch_tier: str = 'primary_dual_branch',
-) -> List[Dict[str, object]]:
-    jobs = []
+    confirm_mode: bool = False,
+    confirm_seeds: Sequence[int] = (0, 1),
+) -> List[Dict[str, Any]]:
+    jobs: List[Dict[str, Any]] = []
+    if confirm_mode:
+        for cfg_id, cell in (('E2_FB_CONFIRM_V2', 'A'), ('E2_FB_CONFIRM_V3', 'D')):
+            for fid in folds:
+                cohort = CANONICAL_FOLD_TO_COHORT[int(fid)]
+                for seed in confirm_seeds:
+                    jobs.append({
+                        'cell': cell,
+                        'config_id': cfg_id,
+                        'fold_id': int(fid),
+                        'cohort': cohort,
+                        'seed_train': int(seed),
+                        'architecture_tier': 'primary_dual_branch',
+                        'is_fallback_confirmation': True,
+                    })
+        return jobs
+
     for cell in cells:
-        cfg_id, _, _ = build_factorial_cell_spec(cell)
+        base_cfg_id, _, _ = build_factorial_cell_spec(cell)
+        cfg_id = _fb_config_id(str(cell), arch_tier, base_cfg_id)
         for fid in folds:
-            cohort = CANONICAL_FOLD_TO_COHORT[fid]
+            cohort = CANONICAL_FOLD_TO_COHORT[int(fid)]
             for seed in seeds:
                 jobs.append({
-                    'cell': cell,
+                    'cell': str(cell),
                     'config_id': cfg_id,
-                    'fold_id': fid,
+                    'fold_id': int(fid),
                     'cohort': cohort,
-                    'seed_train': seed,
+                    'seed_train': int(seed),
                     'architecture_tier': arch_tier,
+                    'is_fallback_confirmation': False,
                 })
     return jobs
+
+
+def _build_e2_unit_config(
+    cell: str,
+    fold_id: int,
+    seed_train: int,
+    arch_tier: str,
+    run_id: str,
+    smoke: bool,
+    config_id_override: Optional[str] = None,
+) -> 'JournalExperimentConfig':
+    base_cfg_id, mspec_base, ospec = build_factorial_cell_spec(cell, pretrained=not smoke)
+    cfg_id = config_id_override or _fb_config_id(cell, arch_tier, base_cfg_id)
+    arch_id = 'global_resnet50_v1' if arch_tier == 'fallback_global_resnet50' else 'dual_branch_mil_v1'
+    mspec = ModelSpec(
+        architecture_id=arch_id,
+        head_type=mspec_base.head_type,
+        clm_link=mspec_base.clm_link,
+        pretrained=not smoke,
+        use_local_branch=(arch_id == 'dual_branch_mil_v1'),
+        use_nonlocal=(arch_id == 'dual_branch_mil_v1'),
+        use_quadrant_tokens=(arch_id == 'dual_branch_mil_v1'),
+        use_cbam=(arch_id == 'dual_branch_mil_v1'),
+    )
+    exp_name = 'E2_fallback_confirm' if 'CONFIRM' in cfg_id else ('E2_fallback' if arch_tier == 'fallback_global_resnet50' else 'E2')
+    return JournalExperimentConfig(
+        study_id='TEST_ONLY_E2' if smoke else 'mlwa_dr_ordinal_extension',
+        protocol_id='TEST_ONLY_E2' if smoke else 'mlwa_journal_v1',
+        run_id=run_id,
+        experiment=exp_name,
+        config_id=cfg_id,
+        fold_id=int(fold_id),
+        cohort=CANONICAL_FOLD_TO_COHORT[int(fold_id)],
+        seeds=SeedConfig(seed_train=int(seed_train)),
+        model=mspec,
+        objective=ospec,
+        training=TrainingSpec(epochs=2 if smoke else 30, sampling_policy='natural_source_train'),
+        is_test_only=smoke,
+    )
 
 
 def run_e2_jobs(
@@ -6379,136 +8218,284 @@ def run_e2_jobs(
     arch_tier: str = 'primary_dual_branch',
     folds_dir: Optional[Path] = None,
     images_root: Optional[Path] = None,
+    patient_map: Optional[Path] = None,
     plan_path: Optional[Path] = None,
     plan_lock_path: Optional[Path] = None,
-    run_id: str = 'e2_factorial_v1',
+    run_id: Optional[str] = None,
     smoke: bool = False,
     device: str = 'auto',
-) -> List[Dict[str, object]]:
+    num_workers: int = DATALOADER_NUM_WORKERS,
+    pin_memory: bool = PIN_MEMORY,
+    confirm_mode: bool = False,
+    confirm_seeds: Sequence[int] = (0, 1),
+) -> List[Dict[str, Any]]:
     lock = verify_frozen_plan(plan_path, plan_lock_path, allow_test_only=smoke)
-    results: List[Dict[str, object]] = []
-    arch_id = 'global_resnet50_v1' if arch_tier == 'fallback_global_resnet50' else 'dual_branch_mil_v1'
-
-    for job in list_e2_jobs(cells=cells, folds=folds, seeds=seeds, arch_tier=arch_tier):
-        cfg_id, mspec_base, ospec = build_factorial_cell_spec(str(job['cell']), pretrained=not smoke)
-        mspec = ModelSpec(
-            architecture_id=arch_id,
-            head_type=mspec_base.head_type,
-            clm_link=mspec_base.clm_link,
-            pretrained=not smoke,
-            use_local_branch=(arch_id == 'dual_branch_mil_v1'),
-            use_nonlocal=(arch_id == 'dual_branch_mil_v1'),
-            use_quadrant_tokens=(arch_id == 'dual_branch_mil_v1'),
-            use_cbam=(arch_id == 'dual_branch_mil_v1'),
-        )
+    eff_out, default_run_id = _e2_effective_output_root(Path(output_dir), arch_tier, confirm_mode)
+    eff_out.mkdir(parents=True, exist_ok=True)
+    use_run_id = run_id or default_run_id
+    results: List[Dict[str, Any]] = []
+    jobs = list_e2_jobs(
+        cells=cells, folds=folds, seeds=seeds, arch_tier=arch_tier,
+        confirm_mode=confirm_mode, confirm_seeds=confirm_seeds,
+    )
+    for job in jobs:
+        eff_arch = 'primary_dual_branch' if job.get('is_fallback_confirmation') else arch_tier
+        cfg_id = str(job['config_id'])
         if smoke:
+            _, mspec_base, ospec = build_factorial_cell_spec(str(job['cell']), pretrained=False)
+            mspec = ModelSpec(
+                architecture_id='global_resnet50_v1' if eff_arch == 'fallback_global_resnet50' else 'dual_branch_mil_v1',
+                head_type=mspec_base.head_type,
+                clm_link=mspec_base.clm_link,
+                pretrained=False,
+                use_local_branch=(eff_arch != 'fallback_global_resnet50'),
+                use_nonlocal=(eff_arch != 'fallback_global_resnet50'),
+                use_quadrant_tokens=(eff_arch != 'fallback_global_resnet50'),
+                use_cbam=(eff_arch != 'fallback_global_resnet50'),
+            )
             res = run_smoke_training_job(
-                experiment='E2',
+                experiment='E2_fallback_confirm' if job.get('is_fallback_confirmation') else ('E2_fallback' if eff_arch == 'fallback_global_resnet50' else 'E2'),
                 config_id=cfg_id,
                 model_spec=mspec,
                 objective_spec=ospec,
-                output_dir=output_dir,
+                output_dir=eff_out,
                 fold_id=int(job['fold_id']),
                 seed_train=int(job['seed_train']),
-                run_id=f'{run_id}_TEST_ONLY',
+                run_id=f'{use_run_id}_TEST_ONLY',
             )
             results.append({'job': job, 'result': res})
             continue
 
         if folds_dir is None or images_root is None:
-            raise ValueError('Production E2 training requires --folds-dir and --images-root.')
+            raise ValueError('Production E2 training requires resolved folds_dir and images_root.')
         dev = ('cuda' if torch.cuda.is_available() else 'cpu') if device == 'auto' else device
-        cfg = JournalExperimentConfig(
-            run_id=run_id,
-            experiment='E2',
-            config_id=cfg_id,
-            fold_id=int(job['fold_id']),
-            cohort=str(job['cohort']),
-            seeds=SeedConfig(seed_train=int(job['seed_train'])),
-            model=mspec,
-            objective=ospec,
-            training=TrainingSpec(),
+        cfg = _build_e2_unit_config(
+            str(job['cell']), int(job['fold_id']), int(job['seed_train']),
+            eff_arch, use_run_id, smoke=False, config_id_override=cfg_id,
         )
-        tr_loader, va_loader, _, nat_counts, hashes, gen = prepare_real_fold_loaders(Path(folds_dir), Path(images_root), cfg)
-        model = JournalGradingModel(mspec)
-        initialize_shared_encoder_state(model, cfg.seeds.seed_train)
-        obj = JournalObjective(ospec, natural_train_counts=nat_counts)
-        res = train_single_unit(
+        res = run_single_unit_with_target_and_cleanup(
             cfg=cfg,
-            model=model,
-            objective=obj,
-            source_train_loader=tr_loader,
-            source_val_loader=va_loader,
-            output_dir=output_dir,
-            source_train_manifest_sha256=hashes['source_train'],
-            source_val_manifest_sha256=hashes['source_val'],
-            code_sha256=get_code_identity(),
+            folds_dir=Path(folds_dir),
+            images_root=Path(images_root),
+            output_dir=eff_out,
             plan_sha256=str(lock['plan_sha256']),
             device=dev,
-            loader_generator=gen,
+            patient_map=patient_map,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
         )
         results.append({'job': job, 'result': res})
     return results
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description='07: E2 2x2 Head x Objective Factorial Training (72 units full).')
-    p.add_argument('--cells', nargs='+', default=['A', 'B', 'C', 'D'], choices=['A', 'B', 'C', 'D'])
-    p.add_argument('--folds', nargs='+', type=int, default=list(range(6)))
-    p.add_argument('--seeds', nargs='+', type=int, default=[0, 1, 2])
-    p.add_argument('--architecture-tier', default='primary_dual_branch', choices=['primary_dual_branch', 'fallback_global_resnet50'])
-    p.add_argument('--list-jobs', action='store_true')
-    p.add_argument('--preflight', action='store_true')
-    p.add_argument('--dry-run', action='store_true')
-    p.add_argument('--smoke', action='store_true')
-    p.add_argument('--folds-dir', type=Path, default=None)
-    p.add_argument('--images-root', type=Path, default=None)
-    p.add_argument('--plan-path', type=Path, default=Path('docs/mlwa/analysis_plan.md'))
-    p.add_argument('--plan-lock-path', type=Path, default=Path('docs/mlwa/analysis_plan.lock.json'))
-    p.add_argument('--output-dir', type=Path, default=Path('outputs/mlwa_journal_e2'))
-    p.add_argument('--run-id', type=str, default='e2_factorial_v1')
-    p.add_argument('--device', type=str, default='auto')
-    return p
+def execute_notebook_07(runtime_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    mode = runtime_cfg['mode']
+    out = Path(runtime_cfg['mode_output_dir']).resolve()
+    _assert_drive_mounted_for_path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    plan_p = Path(runtime_cfg['plan_path'])
+    lock_p = Path(runtime_cfg['plan_lock_path']) if runtime_cfg.get('plan_lock_path') else None
+    resolved_assets: Optional[Dict[str, Any]] = None
 
+    try:
+        if mode == 'list_jobs':
+            df_primary = pd.DataFrame(list_e2_jobs(cells=CELLS, folds=FOLDS, seeds=SEEDS, arch_tier='primary_dual_branch'))
+            df_fb = pd.DataFrame(list_e2_jobs(cells=CELLS, folds=FOLDS, seeds=SEEDS, arch_tier='fallback_global_resnet50'))
+            df_fbc_2 = pd.DataFrame(list_e2_jobs(folds=FOLDS, confirm_mode=True, confirm_seeds=(0, 1)))
+            df_fbc_3 = pd.DataFrame(list_e2_jobs(folds=FOLDS, confirm_mode=True, confirm_seeds=(0, 1, 2)))
+            df_all = pd.concat([df_primary, df_fb, df_fbc_2], ignore_index=True)
+            df_all.to_csv(out / 'e2_job_matrix.csv', index=False)
+            payload = {
+                'status': 'LIST_JOBS_OK',
+                'primary_e2_runs': int(len(df_primary)),
+                'fallback_global_resnet50_runs': int(len(df_fb)),
+                'fallback_confirm_sec73_2seed_runs': int(len(df_fbc_2)),
+                'fallback_confirm_plan31_3seed_runs': int(len(df_fbc_3)),
+                'historical_seed42_compatibility': audit_historical_seed42_compatibility(),
+            }
+            atomic_write_json(out / 'e2_list_jobs_summary.json', payload)
+        elif mode == 'smoke':
+            smoke_folds = [0] if list(FOLDS) == list(range(6)) else list(FOLDS)
+            smoke_seeds = [0] if list(SEEDS) == [0, 1, 2] else list(SEEDS)
+            res = run_e2_jobs(
+                output_dir=out,
+                cells=CELLS,
+                folds=smoke_folds,
+                seeds=smoke_seeds,
+                arch_tier=ARCH_TIER,
+                smoke=True,
+                device='cpu',
+                confirm_mode=FALLBACK_CONFIRMATION_MODE,
+                confirm_seeds=CONFIRM_SEEDS,
+            )
+            eff_dir, eff_run_id = _e2_effective_output_root(out, ARCH_TIER, FALLBACK_CONFIRMATION_MODE)
+            payload = {
+                'status': STATUS_TEST_ONLY,
+                'completed_jobs': len(res),
+                'arch_tier': ARCH_TIER,
+                'fallback_confirmation_mode': bool(FALLBACK_CONFIRMATION_MODE),
+                'effective_output_dir': str(eff_dir),
+                'effective_run_id': eff_run_id,
+                'jobs': res,
+            }
+        elif mode == 'preflight':
+            plan_stat = inspect_analysis_plan_status(plan_p, lock_p)
+            manifest_root, img_root, resolved_assets = resolve_training_assets(runtime_cfg, FOLDS)
+            matrix_df = pd.DataFrame(list_e2_jobs(
+                cells=CELLS, folds=FOLDS, seeds=SEEDS, arch_tier=ARCH_TIER,
+                confirm_mode=FALLBACK_CONFIRMATION_MODE, confirm_seeds=CONFIRM_SEEDS,
+            ))
+            matrix_df.to_csv(out / 'e2_job_matrix.csv', index=False)
+            ready = manifest_root is not None and img_root is not None
+            payload = {
+                'status': STATUS_PREFLIGHT_OK if ready else STATUS_PENDING_ASSETS,
+                'n_selected_jobs': int(len(matrix_df)),
+                'arch_tier': ARCH_TIER,
+                'historical_seed42_compatibility': audit_historical_seed42_compatibility(),
+                'plan_status': plan_stat,
+                'assets_ready': ready,
+                'production_ready': bool(ready and plan_stat.get('frozen_verified')),
+            }
+        elif mode == 'resource_benchmark':
+            plan_stat = inspect_analysis_plan_status(plan_p, lock_p)
+            manifest_root, img_root, resolved_assets = resolve_training_assets(runtime_cfg, BENCHMARK_FOLDS)
+            if manifest_root is None or img_root is None:
+                payload = {'status': STATUS_PENDING_ASSETS, 'reason': resolved_assets.get('reason'), 'plan_status': plan_stat}
+            else:
+                dev = ('cuda' if torch.cuda.is_available() else 'cpu') if DEVICE == 'auto' else DEVICE
+                pmap = Path(runtime_cfg['patient_map']) if runtime_cfg.get('patient_map') else None
+                fold_extrema = verify_benchmark_fold_extrema(manifest_root, BENCHMARK_FOLDS, patient_map=pmap)
+                eff_dir, _ = _e2_effective_output_root(out, ARCH_TIER, FALLBACK_CONFIRMATION_MODE)
+                eff_dir.mkdir(parents=True, exist_ok=True)
+                selected_cells = list(BENCHMARK_CELLS)
+                expected_units = len(selected_cells) * len(BENCHMARK_FOLDS) * len(BENCHMARK_SEEDS)
+                total_campaign = len(list_e2_jobs(cells=CELLS, folds=FOLDS, seeds=SEEDS, arch_tier=ARCH_TIER))
+                bench_path = eff_dir / 'e2_resource_benchmark.json'
+                bmarks: List[Dict[str, Any]] = []
+                sweep_results: List[Dict[str, Any]] = []
+                for cell in selected_cells:
+                    for fid in BENCHMARK_FOLDS:
+                        for seed in BENCHMARK_SEEDS:
+                            cfg = _build_e2_unit_config(str(cell), int(fid), int(seed), ARCH_TIER, 'e2_benchmark_source_only', smoke=False)
+                            prof_epochs = (1, 16) if bool(cfg.objective.use_qwk) else (1,)
+                            bmarks.append(benchmark_source_unit(
+                                cfg=cfg,
+                                folds_dir=manifest_root,
+                                images_root=img_root,
+                                output_dir=eff_dir,
+                                staging_seconds=float(resolved_assets.get('staging_seconds', 0.0)),
+                                device=dev,
+                                patient_map=pmap,
+                                profile_epochs=prof_epochs,
+                            ))
+                            if DIAGNOSTIC_SWEEP_PAIRS and len(sweep_results) == 0:
+                                for sw in build_diagnostic_sweep_configs(cfg, DIAGNOSTIC_SWEEP_PAIRS):
+                                    sw_res = benchmark_source_unit(
+                                        cfg=sw['config'], folds_dir=manifest_root, images_root=img_root,
+                                        output_dir=eff_dir / 'diagnostic_sweeps',
+                                        staging_seconds=float(resolved_assets.get('staging_seconds', 0.0)),
+                                        device=dev, patient_map=pmap, num_workers=sw['num_workers'],
+                                        warmup_steps=0, train_profile_steps=1, val_profile_steps=1, profile_epochs=(1,),
+                                    )
+                                    sweep_results.append({
+                                        'batch_size': sw['batch_size'],
+                                        'num_workers': sw['num_workers'],
+                                        'production_batch_size_unchanged': int(cfg.training.batch_size),
+                                        'benchmark': sw_res,
+                                    })
+                            summary = summarize_benchmark_campaign(
+                                bmarks,
+                                expected_units=expected_units,
+                                total_campaign_units=total_campaign,
+                            )
+                            atomic_write_json(bench_path, {
+                                'status': summary['status'],
+                                'allow_draft_plan_benchmark': True,
+                                'arch_tier': ARCH_TIER,
+                                'summary': summary,
+                                'fold_extrema': fold_extrema,
+                                'benchmarks': bmarks,
+                                'diagnostic_sweeps': sweep_results,
+                                'plan_status': plan_stat,
+                            })
+                if not bmarks:
+                    summary = summarize_benchmark_campaign([], expected_units=expected_units, total_campaign_units=total_campaign)
+                    atomic_write_json(bench_path, {
+                        'status': summary['status'],
+                        'allow_draft_plan_benchmark': True,
+                        'summary': summary,
+                        'fold_extrema': fold_extrema,
+                        'benchmarks': bmarks,
+                        'diagnostic_sweeps': sweep_results,
+                        'plan_status': plan_stat,
+                    })
+                payload = {
+                    'status': summary['status'],
+                    'allow_draft_plan_benchmark': True,
+                    'summary': summary,
+                    'fold_extrema': fold_extrema,
+                    'benchmark_json': str(bench_path),
+                    'benchmarks': bmarks,
+                    'diagnostic_sweeps': sweep_results,
+                    'plan_status': plan_stat,
+                }
+        elif mode == 'production':
+            plan_stat = inspect_analysis_plan_status(plan_p, lock_p)
+            if not plan_stat.get('frozen_verified'):
+                payload = {
+                    'status': STATUS_FAILED,
+                    'blocked_reason': plan_stat.get('reason'),
+                    'plan_status': plan_stat,
+                }
+                write_nb_provenance_bundle(out, runtime_cfg, resolved_assets, payload, STATUS_FAILED, error_repr=str(plan_stat.get('reason')))
+                raise RuntimeError(f"Frozen analysis plan verification failed: {plan_stat.get('reason')}")
+            manifest_root, img_root, resolved_assets = resolve_training_assets(runtime_cfg, FOLDS)
+            if manifest_root is None or img_root is None:
+                payload = {'status': STATUS_PENDING_ASSETS, 'reason': resolved_assets.get('reason')}
+                write_nb_provenance_bundle(out, runtime_cfg, resolved_assets, payload, STATUS_PENDING_ASSETS)
+                return payload
+            pmap = Path(runtime_cfg['patient_map']) if runtime_cfg.get('patient_map') else None
+            res = run_e2_jobs(
+                output_dir=out,
+                cells=CELLS,
+                folds=FOLDS,
+                seeds=SEEDS,
+                arch_tier=ARCH_TIER,
+                folds_dir=manifest_root,
+                images_root=img_root,
+                patient_map=pmap,
+                plan_path=plan_p,
+                plan_lock_path=lock_p,
+                smoke=False,
+                device=DEVICE,
+                confirm_mode=FALLBACK_CONFIRMATION_MODE,
+                confirm_seeds=CONFIRM_SEEDS,
+            )
+            eff_dir, eff_run_id = _e2_effective_output_root(out, ARCH_TIER, FALLBACK_CONFIRMATION_MODE)
+            payload = {
+                'status': STATUS_COMPLETE,
+                'completed_jobs': len(res),
+                'arch_tier': ARCH_TIER,
+                'effective_output_dir': str(eff_dir),
+                'effective_run_id': eff_run_id,
+                'jobs': res,
+            }
+        else:
+            raise ValueError(f'Unsupported MODE={mode!r}')
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.list_jobs:
-        jobs = list_e2_jobs(args.cells, args.folds, args.seeds, args.architecture_tier)
-        print(f'Total unique E2 jobs: {len(jobs)}')
-        for j in jobs[:10]:
-            print(' ', j)
-        return 0
-    if args.preflight or args.dry_run:
-        lock = verify_frozen_plan(args.plan_path, args.plan_lock_path, allow_test_only=args.smoke or args.dry_run)
-        print(json.dumps({'status': 'PREFLIGHT_OK', 'n_jobs': len(list_e2_jobs(args.cells, args.folds, args.seeds, args.architecture_tier)), 'plan': lock}, indent=2))
-        return 0
-    folds = [0] if (args.smoke and args.folds == list(range(6))) else args.folds
-    seeds = [0] if (args.smoke and args.seeds == [0, 1, 2]) else args.seeds
-    res = run_e2_jobs(
-        output_dir=args.output_dir, cells=args.cells, folds=folds, seeds=seeds,
-        arch_tier=args.architecture_tier, folds_dir=args.folds_dir, images_root=args.images_root,
-        plan_path=args.plan_path, plan_lock_path=args.plan_lock_path, run_id=args.run_id,
-        smoke=args.smoke, device=args.device,
-    )
-    print(json.dumps({'completed_jobs': len(res)}, indent=2))
-    return 0
+        write_nb_provenance_bundle(out, runtime_cfg, resolved_assets, payload, str(payload['status']))
+        return payload
+    except BaseException as exc:
+        write_nb_provenance_bundle(out, runtime_cfg, resolved_assets, None, STATUS_FAILED, error_repr=repr(exc))
+        raise
+
+# %% [markdown]
+# ## Execute Notebook & Display Persistent Outputs
 
 # %%
-if __name__ == '__main__' and _running_in_notebook():
-    _paths = resolve_runtime_paths(_REPO)
-    _out = Path(OUTPUT_DIR) if OUTPUT_DIR is not None else (_paths['outputs'] / 'mlwa_journal_e2')
-    print(run_e2_jobs(
-        output_dir=_out,
-        cells=CELLS,
-        folds=[0] if SMOKE else FOLDS,
-        seeds=[0] if SMOKE else SEEDS,
-        arch_tier=ARCH_TIER,
-        folds_dir=_paths['folds'],
-        images_root=_paths['images'],
-        smoke=SMOKE,
-    ))
+_EXECUTION_RESULT = execute_notebook_07(RUNTIME_CONFIG)
+print('\n=== NOTEBOOK 07 EXECUTION COMPLETE ===')
+print('Persistent output directory:', RUNTIME_CONFIG['mode_output_dir'])
+print(json.dumps({'status': _EXECUTION_RESULT.get('status'), 'output_dir': RUNTIME_CONFIG['mode_output_dir']}, indent=2, default=str))
+display(_EXECUTION_RESULT)
 
-# %%
-if __name__ == '__main__' and not _running_in_notebook():
-    raise SystemExit(main())

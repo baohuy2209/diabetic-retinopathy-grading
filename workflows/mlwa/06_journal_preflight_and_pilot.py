@@ -1,31 +1,48 @@
 # %% [markdown]
-# # 1. Notebook 06 · MLWA Journal Preflight, Asset Audit & Pilot Profiler
-#
-# Standalone Google Colab and local workflow for MLWA journal preflight checks,
-# Notebook 00-compatible asset staging, historical P0 validation, real DataLoader
-# inspection, and protocol-faithful GPU pilot profiling (`E2_D_clm_cloglog_nll_qwk`,
-# Folds 4 & 1).
-#
-# - **Smoke mode** (`MODE = "smoke"`): Offline `TEST_ONLY` synthetic verification.
-# - **Preflight mode** (`MODE = "preflight"`): Evidence-based asset, manifest, P0,
-#   pooled-head, and analysis-plan audit (non-destructive).
-# - **Pilot mode** (`MODE = "pilot"`): Requires real images, all 18 canonical LODO
-#   manifests, a frozen `analysis_plan.md` + `analysis_plan.lock.json`, and a CUDA GPU.
+# # 1. Notebook 06 · MLWA Journal Preflight, Asset Audit & Unified Benchmarker
+# 
+# Standalone Google Colab and local workflow for MLWA journal preflight checks, Notebook 00-compatible asset staging, historical P0 validation, real DataLoader inspection, unified draft-plan resource benchmarking (`E2`, `E2b`, `E4`, `Galdran`, `Fallback`), and frozen-plan GPU pilot profiling.
 
 # %%
-NOTEBOOK_CODE_SHA256 = '1e25714429f34adc30a4aabd80a9fcc6bc13d0acd5caaa363b9c8170abb4867e'
+NOTEBOOK_CODE_SHA256 = 'd406e77fb3b6268ebd8db031dcf7ea12f8df3ff3ccda342056aaaa35fcf9b465'
 
 # %% [markdown]
-# ## 2. Environment Bootstrap and Dependency Setup
+# ## 2. Master Imports (Single Import Cell)
 
 # %%
+# ==============================================================================
+# MASTER IMPORTS (SINGLE IMPORT CELL FOR ENTIRE NOTEBOOK 06)
+# ==============================================================================
+
+# 1. Python standard library imports
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import ctypes
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
+import gc
+import hashlib
 import importlib.util
+import json
+import logging
+import math
 import os
+from pathlib import Path, PurePosixPath
 import platform
+import random
+import re
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from uuid import uuid4
+import warnings
+import zipfile
 
+# 2. Runtime detection
 IN_COLAB: bool = (
     'COLAB_RELEASE_TAG' in os.environ
     or 'COLAB_BACKEND_VERSION' in os.environ
@@ -36,67 +53,42 @@ IN_COLAB: bool = (
 def _running_in_notebook() -> bool:
     if 'ipykernel' not in sys.modules and 'google.colab' not in sys.modules:
         return False
-    try:
-        from IPython import get_ipython
-        ip = get_ipython()
+    ipy_mod = sys.modules.get('IPython')
+    if ipy_mod is not None and hasattr(ipy_mod, 'get_ipython'):
+        ip = ipy_mod.get_ipython()
         return ip is not None and ip.__class__.__name__ != 'TerminalInteractiveShell'
-    except Exception:
-        return False
+    return 'google.colab' in sys.modules
 
 
-def _ensure_missing_dependencies() -> dict:
-    """Install only missing PyPI dependencies without altering preinstalled PyTorch/CUDA/NumPy/OpenCV."""
-    # Core stack checked gently; never force-upgrade torch/torchvision/numpy/cv2 in Colab.
-    required_pkgs = {
-        'numpy': 'numpy',
-        'pandas': 'pandas',
-        'scipy': 'scipy',
-        'sklearn': 'scikit-learn',
-        'pyarrow': 'pyarrow',
-        'tqdm': 'tqdm',
-        'PIL': 'Pillow',
-        'albumentations': 'albumentations',
-        'cv2': 'opencv-python-headless',
-        'torch': 'torch',
-        'torchvision': 'torchvision',
-    }
-    missing = [pkg for mod, pkg in required_pkgs.items() if importlib.util.find_spec(mod) is None]
-    installed_now = []
-    if missing and IN_COLAB:
-        subprocess.check_call([sys.executable, '-m', 'pip', 'install', *missing])
-        installed_now = list(missing)
-    elif missing:
+# 3. Missing dependency check (never force-upgrade PyTorch/CUDA/NumPy/OpenCV)
+_REQUIRED_PACKAGES: Dict[str, str] = {
+    'numpy': 'numpy',
+    'pandas': 'pandas',
+    'scipy': 'scipy',
+    'sklearn': 'scikit-learn',
+    'pyarrow': 'pyarrow',
+    'tqdm': 'tqdm',
+    'PIL': 'Pillow',
+    'albumentations': 'albumentations',
+    'cv2': 'opencv-python-headless',
+    'torch': 'torch',
+    'torchvision': 'torchvision',
+}
+_missing_pkgs = [
+    pkg for mod, pkg in _REQUIRED_PACKAGES.items() if importlib.util.find_spec(mod) is None
+]
+_INSTALLED_NOW: List[str] = []
+if _missing_pkgs:
+    if IN_COLAB and os.environ.get('DR_SKIP_PIP_BOOTSTRAP', '0') != '1':
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install', *_missing_pkgs])
+        _INSTALLED_NOW = list(_missing_pkgs)
+    else:
         raise ImportError(
-            f'Missing required Python packages in local environment: {missing}. '
+            f'Missing required Python packages: {_missing_pkgs}. '
             'Install them in your environment before running Notebook 06.'
         )
-    return {'missing_installed': installed_now, 'in_colab': IN_COLAB}
 
-
-_BOOTSTRAP_INFO = _ensure_missing_dependencies() if (__name__ == '__main__' or _running_in_notebook()) else {'missing_installed': [], 'in_colab': IN_COLAB}
-
-# %% [markdown]
-# ## 3. Master Imports
-
-# %%
-import argparse
-import gc
-import hashlib
-import json
-import logging
-import math
-import random
-import re
-import shutil
-import time
-import warnings
-import zipfile
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
-from uuid import uuid4
-
+# 4. Third-party scientific & deep-learning imports
 import albumentations as A
 import cv2
 import numpy as np
@@ -104,8 +96,10 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torchvision
 import torchvision.models as models
 from PIL import Image
+from scipy.special import ndtr
 from scipy.stats import wilcoxon
 from sklearn.metrics import cohen_kappa_score, confusion_matrix, roc_auc_score, roc_curve
 from torch.optim import AdamW
@@ -113,11 +107,23 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
-try:
-    from IPython.display import display
-except Exception:
-    def display(obj: Any) -> None:
-        print(obj)
+# 5. Conditional Google Colab & notebook display imports
+if IN_COLAB:
+    from google.colab import drive as _colab_drive
+else:
+    _colab_drive = None
+
+if _running_in_notebook():
+    try:
+        from IPython.display import display
+    except Exception:
+        def display(*objs: Any) -> None:
+            for _obj in objs:
+                print(_obj)
+else:
+    def display(*objs: Any) -> None:
+        for _obj in objs:
+            print(_obj)
 
 if not hasattr(A, 'Affine') or not hasattr(A, 'RandomBrightnessContrast') or not hasattr(A, 'Resize'):
     raise RuntimeError(
@@ -125,40 +131,54 @@ if not hasattr(A, 'Affine') or not hasattr(A, 'RandomBrightnessContrast') or not
         'expected Resize, Affine, and RandomBrightnessContrast.'
     )
 
-_RUNTIME_ENV_VERSIONS = {
+_RUNTIME_ENV_VERSIONS: Dict[str, Any] = {
     'python': platform.python_version(),
     'platform': platform.platform(),
+    'in_colab': IN_COLAB,
     'numpy': getattr(np, '__version__', 'unknown'),
     'pandas': getattr(pd, '__version__', 'unknown'),
     'torch': getattr(torch, '__version__', 'unknown'),
-    'torchvision': getattr(__import__('torchvision'), '__version__', 'unknown'),
+    'torchvision': getattr(torchvision, '__version__', 'unknown'),
     'cuda_available': bool(torch.cuda.is_available()),
     'cuda_device_count': int(torch.cuda.device_count()) if torch.cuda.is_available() else 0,
     'cuda_device_name': torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
     'cv2': getattr(cv2, '__version__', 'unknown'),
     'albumentations': getattr(A, '__version__', 'unknown'),
 }
-print('Runtime environment versions:', json.dumps(_RUNTIME_ENV_VERSIONS, indent=2))
+print('Master Imports OK | Runtime environment versions:', json.dumps(_RUNTIME_ENV_VERSIONS, indent=2))
+
+# %% [markdown]
+# ## 3. Environment Bootstrap Status
+
+# %%
+_BOOTSTRAP_INFO: Dict[str, Any] = {
+    'missing_installed': list(_INSTALLED_NOW),
+    'in_colab': IN_COLAB,
+    'vcpu_count': int(os.cpu_count() or 1),
+}
+print('Bootstrap status:', json.dumps(_BOOTSTRAP_INFO, indent=2))
 
 # %% [markdown]
 # ## 4. Runtime Configuration and Execution Mode
 
 # %%
 # Single authoritative execution mode for notebook runs:
-#   "smoke"     : Offline TEST_ONLY CPU check on synthetic fixtures (no Drive or frozen plan needed)
-#   "preflight" : Non-destructive audit of LODO manifests, images, P0 cache, pooled assets & plan
-#   "pilot"     : Real-asset GPU profiling on Fold 4 (EyePACS) and Fold 1 (IDRiD) under frozen plan
-#   "list_jobs" : Print expanded MLWA job matrix summary
-#   "dry_run"   : Resolve and validate paths/configuration without staging or training
+#   "smoke"              : Offline TEST_ONLY CPU check on synthetic fixtures
+#   "preflight"          : Non-destructive audit of LODO manifests, images, P0 cache, pooled assets & plan
+#   "list_jobs"          : Export expanded MLWA job matrix and Scenarios A-D workload inventory
+#   "resource_benchmark" : Draft-plan-compatible source-only telemetry & VRAM benchmarker across E2/E2b/E4/Fallback
+#   "production"         : Frozen-plan preflight + pilot gate check (refuses DRAFT analysis_plan.md)
+#   "pilot"              : Frozen-plan GPU profiler on Fold 4 (EyePACS) and Fold 1 (IDRiD)
+#   "dry_run"            : Resolve and validate paths/configuration without staging or training
 MODE: str = os.environ.get('DR_NOTEBOOK_MODE', 'smoke')
-RUN_TAG: Optional[str] = os.environ.get('DR_RUN_TAG') or None  # Optional custom subfolder tag inside mode directory
+SMOKE: bool = (MODE == 'smoke')
+RUN_TAG: Optional[str] = os.environ.get('DR_RUN_TAG') or None
 OUTPUT_DIR: Optional[str] = (
     os.environ.get('DR_SMOKE_DIR')
-    if MODE == 'smoke' and os.environ.get('DR_SMOKE_DIR')
+    if SMOKE and os.environ.get('DR_SMOKE_DIR')
     else os.environ.get('DR_OUTPUT_DIR')
-) or None  # Optional explicit full output directory override
+) or None
 
-# Optional explicit path overrides (None lets Notebook 00 / Colab defaults and DR_* env vars apply)
 THESIS_ROOT_OVERRIDE: Optional[str] = None
 INPUTS_OVERRIDE: Optional[str] = None
 OUTPUTS_OVERRIDE: Optional[str] = None
@@ -175,17 +195,32 @@ PLAN_LOCK_PATH_OVERRIDE: Optional[str] = None
 POOLED_CHECKPOINTS_OVERRIDE: Optional[str] = None
 POOLED_METADATA_OVERRIDE: Optional[str] = None
 
-# Colab & profiling operational settings
-MOUNT_DRIVE_FOR_SMOKE: bool = False
-STAGE_DRIVE_DIR_TO_SSD: bool = False  # Copy already-extracted Drive folders onto local SSD before pilot
+MOUNT_DRIVE_FOR_SMOKE: bool = True
+STAGE_DRIVE_DIR_TO_SSD: bool = False
 SHOW_PROGRESS: bool = True
 DATALOADER_NUM_WORKERS: int = 2 if IN_COLAB else 0
 PIN_MEMORY: bool = bool(torch.cuda.is_available())
 PILOT_WARMUP_STEPS: int = 1
 PILOT_PROFILE_STEPS: int = 4
-ALLOW_CPU_PILOT_DIAGNOSTIC: bool = os.environ.get('DR_ALLOW_CPU_PILOT_DIAGNOSTIC', '0').lower() in ('1', 'true', 'yes')  # Never silently fall back to CPU during real GPU pilot
+ALLOW_CPU_PILOT_DIAGNOSTIC: bool = (
+    os.environ.get('DR_ALLOW_CPU_PILOT_DIAGNOSTIC', '0').lower() in ('1', 'true', 'yes')
+)
+ALLOW_CPU_BENCHMARK_DIAGNOSTIC: bool = (
+    os.environ.get('DR_ALLOW_CPU_BENCHMARK_DIAGNOSTIC', '0').lower() in ('1', 'true', 'yes')
+    or ALLOW_CPU_PILOT_DIAGNOSTIC
+)
 
-VALID_NOTEBOOK_MODES = ('smoke', 'preflight', 'pilot', 'list_jobs', 'dry_run')
+BENCHMARK_TARGETS: List[str] = [
+    'E2_A', 'E2_B', 'E2_C', 'E2_D',
+    'E2b_logit', 'E4_cui', 'E4_menon', 'E4_galdran', 'E2_FB_A',
+]
+BENCHMARK_FOLDS: List[int] = [4, 1]
+BENCHMARK_WARMUP_STEPS: int = 1
+BENCHMARK_PROFILE_STEPS: int = 3
+BENCHMARK_PRETRAINED: bool = os.environ.get('DR_BENCHMARK_PRETRAINED', '1').lower() not in ('0', 'false', 'no')
+DIAGNOSTIC_SWEEP_PAIRS: List[Tuple[int, int]] = []
+
+VALID_NOTEBOOK_MODES = ('smoke', 'preflight', 'list_jobs', 'resource_benchmark', 'production', 'pilot', 'dry_run')
 if MODE not in VALID_NOTEBOOK_MODES:
     raise ValueError(f"Unsupported MODE='{MODE}'. Expected one of {VALID_NOTEBOOK_MODES}.")
 
@@ -193,27 +228,467 @@ if MODE not in VALID_NOTEBOOK_MODES:
 # ## 5. Google Drive Initialization
 
 # %%
+def _is_google_drive_mounted(mount_point: Path = Path('/content/drive')) -> bool:
+    mp = Path(mount_point)
+    if not (mp / 'MyDrive').is_dir():
+        return False
+    try:
+        if os.path.ismount(str(mp)):
+            return True
+    except Exception:
+        pass
+    mounts_file = Path('/proc/mounts')
+    if mounts_file.is_file():
+        try:
+            mp_str = str(mp.resolve()) if mp.exists() else str(mp)
+            for line in mounts_file.read_text(encoding='utf-8', errors='ignore').splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and (parts[1] == str(mp) or parts[1] == mp_str):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_under_drive_root(target_path: Path, mount_point: Path = Path('/content/drive')) -> bool:
+    p_str = os.path.abspath(str(target_path)).replace('\\', '/').rstrip('/')
+    m_str = os.path.abspath(str(mount_point)).replace('\\', '/').rstrip('/')
+    p_posix = str(target_path).replace('\\', '/').rstrip('/')
+    return (
+        p_str == m_str
+        or p_str.startswith(m_str + '/')
+        or p_posix == '/content/drive'
+        or p_posix.startswith('/content/drive/')
+    )
+
+
+def _assert_drive_mounted_for_path(target_path: Path) -> None:
+    if not IN_COLAB:
+        return
+    if _is_under_drive_root(Path(target_path)) and not _is_google_drive_mounted():
+        raise RuntimeError(
+            f'Google Drive is not mounted at /content/drive; refusing persistent write to {str(target_path)!r}.'
+        )
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        Path(child).resolve().relative_to(Path(parent).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ar = Path(a).resolve()
+    br = Path(b).resolve()
+    return ar == br or _is_subpath(ar, br) or _is_subpath(br, ar)
+
+
+def _validate_diagnostic_output_isolation(
+    mode: str,
+    mode_out: Path,
+    outputs_dir: Path,
+    journal_root: Path,
+    p0_run: Optional[Path],
+    production_dir: Path,
+) -> None:
+    if mode not in ('smoke', 'resource_benchmark'):
+        return
+    protected: List[Tuple[str, Path]] = [
+        ('historical outputs/mlwa', outputs_dir / 'mlwa'),
+        ('production outputs/mlwa_journal/production', journal_root / '06_preflight_and_pilot' / 'production'),
+        ('production directory', production_dir),
+    ]
+    if p0_run is not None:
+        protected.append(('P0_RUN cache', p0_run))
+    for label, ppath in protected:
+        if _paths_overlap(mode_out, ppath):
+            raise ValueError(
+                f'Refusing MODE={mode!r} output directory {str(mode_out)!r}: overlaps {label} ({str(ppath)!r}).'
+            )
+
+
 def mount_google_drive_if_needed(mode: str = MODE, mount_for_smoke: bool = MOUNT_DRIVE_FOR_SMOKE) -> bool:
-    """Mount Google Drive conditionally in Colab without breaking local execution or smoke mode."""
     if not IN_COLAB:
         return False
     if mode == 'smoke' and not mount_for_smoke:
-        return Path('/content/drive/MyDrive').is_dir()
-    if not Path('/content/drive/MyDrive').is_dir():
-        from google.colab import drive
-        drive.mount('/content/drive')
-    return Path('/content/drive/MyDrive').is_dir()
+        return _is_google_drive_mounted()
+    if not _is_google_drive_mounted():
+        if _colab_drive is None:
+            raise RuntimeError('Colab detected but google.colab.drive could not be imported.')
+        _colab_drive.mount('/content/drive')
+        if not _is_google_drive_mounted():
+            raise RuntimeError('google.colab.drive.mount returned without active /content/drive/MyDrive mount.')
+    return True
 
 
 if __name__ == '__main__' and _running_in_notebook():
     _DRIVE_MOUNTED = mount_google_drive_if_needed(MODE, MOUNT_DRIVE_FOR_SMOKE)
 else:
-    _DRIVE_MOUNTED = False
+    _DRIVE_MOUNTED = _is_google_drive_mounted() if IN_COLAB else False
 
 # %% [markdown]
 # ## 6. Runtime Path Resolution
 
 # %%
+def is_colab_runtime() -> bool:
+    return (
+        'COLAB_RELEASE_TAG' in os.environ
+        or 'COLAB_BACKEND_VERSION' in os.environ
+        or 'google.colab' in sys.modules
+    )
+
+
+def find_optional_repo_root(start: Optional[Path] = None) -> Optional[Path]:
+    cands = []
+    if start is not None:
+        cands.append(Path(start).expanduser().resolve())
+    cands.append(Path.cwd().resolve())
+    if '__file__' in globals():
+        cands.append(Path(__file__).resolve().parents[2])
+    for base in cands:
+        for cur in (base, *base.parents):
+            if (cur / 'pyproject.toml').is_file() and (cur / 'experiments' / 'mlwa').is_dir():
+                return cur
+    return None
+
+
+def find_repo_root(start: Optional[Path] = None) -> Path:
+    repo = find_optional_repo_root(start)
+    if repo is not None:
+        return repo
+    if start is not None:
+        return Path(start).expanduser().resolve()
+    if '__file__' in globals():
+        return Path(__file__).resolve().parents[2]
+    return Path.cwd().resolve()
+
+
+def _pick_env_or_override(
+    explicit_value: Optional[Any],
+    env_names: Tuple[str, ...],
+    default_value: Optional[Path],
+) -> Optional[Path]:
+    if explicit_value is not None:
+        return Path(explicit_value).expanduser().resolve()
+    for env_name in env_names:
+        val = os.environ.get(env_name)
+        if val:
+            return Path(val).expanduser().resolve()
+    return default_value.expanduser().resolve() if default_value is not None else None
+
+
+def resolve_runtime_paths(
+    repo_root: Optional[Path] = None,
+    *,
+    in_colab: Optional[bool] = None,
+    explicit_overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    ovr = explicit_overrides or {}
+    colab = is_colab_runtime() if in_colab is None else bool(in_colab)
+    optional_repo = find_optional_repo_root(repo_root)
+
+    default_thesis_root = (
+        Path('/content/drive/MyDrive/dr_thesis')
+        if colab
+        else (Path(repo_root).expanduser().resolve() if repo_root is not None else (optional_repo or Path.cwd().resolve()))
+    )
+    dr_root = _pick_env_or_override(
+        ovr.get('dr_root') if ovr.get('dr_root') is not None else ovr.get('thesis_root'),
+        ('DR_ROOT', 'DR_THESIS_ROOT'),
+        default_thesis_root,
+    )
+    assert dr_root is not None
+
+    inputs = _pick_env_or_override(ovr.get('inputs'), ('DR_INPUTS',), dr_root / 'inputs')
+    assert inputs is not None
+    outputs_base = _pick_env_or_override(ovr.get('outputs'), ('DR_OUTPUTS',), dr_root / 'outputs')
+    assert outputs_base is not None
+    default_work = Path('/content/dr_thesis_work') if colab else (dr_root / 'work')
+    work = _pick_env_or_override(ovr.get('work'), ('DR_WORK',), default_work)
+    assert work is not None
+
+    img_zip_cand = inputs / 'native_cropped.zip'
+    img_dir_cand = inputs / 'native_cropped'
+    default_images = img_zip_cand if img_zip_cand.is_file() else (img_dir_cand if img_dir_cand.is_dir() else img_zip_cand)
+    images = _pick_env_or_override(
+        ovr.get('images') if ovr.get('images') is not None else ovr.get('image_source'),
+        ('DR_IMAGES', 'DR_IMAGE_SOURCE'),
+        default_images,
+    )
+    assert images is not None
+
+    fold_dir_cand = inputs / 'lodo_folds'
+    fold_zip_cand = inputs / 'lodo_folds.zip'
+    default_folds = fold_dir_cand if fold_dir_cand.is_dir() else (fold_zip_cand if fold_zip_cand.is_file() else fold_dir_cand)
+    folds = _pick_env_or_override(
+        ovr.get('folds') if ovr.get('folds') is not None else ovr.get('fold_source'),
+        ('DR_FOLDS', 'DR_FOLD_SOURCE'),
+        default_folds,
+    )
+    assert folds is not None
+
+    ckpt_zip_cand = inputs / 'checkpoints.zip'
+    ckpt_dir_cand = inputs / 'checkpoints'
+    default_ckpts = ckpt_zip_cand if ckpt_zip_cand.is_file() else (ckpt_dir_cand if ckpt_dir_cand.is_dir() else ckpt_zip_cand)
+    checkpoints = _pick_env_or_override(
+        ovr.get('checkpoints') if ovr.get('checkpoints') is not None else ovr.get('checkpoint_source'),
+        ('DR_CHECKPOINTS', 'DR_CHECKPOINT_SOURCE'),
+        default_ckpts,
+    )
+    assert checkpoints is not None
+
+    reference_path = _pick_env_or_override(
+        ovr.get('reference_path'),
+        ('DR_REFERENCE',),
+        inputs / 'reference' / 'lodo_summary_with_calibrated_screening.json',
+    )
+    patient_map = _pick_env_or_override(ovr.get('patient_map'), ('DR_PATIENT_MAP',), None)
+    pooled_ckpts = _pick_env_or_override(ovr.get('pooled_checkpoints'), ('DR_POOLED_CHECKPOINTS',), inputs / 'checkpoints_head_ablation')
+    pooled_meta = _pick_env_or_override(ovr.get('pooled_metadata'), ('DR_POOLED_METADATA',), inputs / 'hybrid')
+
+    p0_run_id = str(ovr.get('p0_run_id') or os.environ.get('DR_P0_ID', 'p0_thesis_fp32'))
+    default_p0_colab = outputs_base / 'mlwa' / p0_run_id
+    repo_p0_cand = (optional_repo / 'result' / 'p0_fp32_main_lodo_v1') if optional_repo is not None else None
+    if ovr.get('p0_run') is not None:
+        p0_run = Path(ovr['p0_run']).expanduser().resolve()
+    elif os.environ.get('DR_P0_RUN'):
+        p0_run = Path(os.environ['DR_P0_RUN']).expanduser().resolve()
+    elif ovr.get('p0_run_id') or os.environ.get('DR_P0_ID') or default_p0_colab.exists() or colab or repo_p0_cand is None:
+        p0_run = default_p0_colab.resolve()
+    elif repo_p0_cand.is_dir():
+        p0_run = repo_p0_cand.resolve()
+    else:
+        p0_run = default_p0_colab.resolve()
+
+    if ovr.get('journal_outputs_root') is not None:
+        journal_outputs_root = Path(ovr['journal_outputs_root']).expanduser().resolve()
+    elif os.environ.get('DR_JOURNAL_OUTPUTS'):
+        journal_outputs_root = Path(os.environ['DR_JOURNAL_OUTPUTS']).expanduser().resolve()
+    else:
+        journal_outputs_root = (outputs_base / 'mlwa_journal').resolve()
+
+    if ovr.get('journal_output') is not None:
+        journal_output = Path(ovr['journal_output']).expanduser().resolve()
+    else:
+        journal_output = (journal_outputs_root / '06_preflight_and_pilot').resolve()
+
+    plan_candidates = [dr_root / 'docs' / 'mlwa' / 'analysis_plan.md', inputs / 'analysis_plan.md']
+    if optional_repo is not None:
+        plan_candidates.append(optional_repo / 'docs' / 'mlwa' / 'analysis_plan.md')
+    default_plan = next((p for p in plan_candidates if p.is_file()), dr_root / 'docs' / 'mlwa' / 'analysis_plan.md')
+    plan_path = _pick_env_or_override(ovr.get('plan_path'), ('DR_PLAN_PATH',), default_plan)
+    assert plan_path is not None
+    default_lock = plan_path.with_name('analysis_plan.lock.json')
+    plan_lock_path = _pick_env_or_override(ovr.get('plan_lock_path'), ('DR_PLAN_LOCK_PATH',), default_lock)
+
+    image_root_override = _pick_env_or_override(ovr.get('image_root_override'), ('DR_IMAGE_ROOT_OVERRIDE',), None)
+    manifest_root_override = _pick_env_or_override(ovr.get('manifest_root_override'), ('DR_MANIFEST_ROOT_OVERRIDE',), None)
+
+    return {
+        'in_colab': colab,
+        'optional_repo_root': optional_repo,
+        'repo_root': optional_repo if optional_repo is not None else dr_root,
+        'dr_root': dr_root,
+        'thesis_root': dr_root,
+        'inputs': inputs,
+        'outputs': outputs_base,
+        'work': work,
+        'images': images,
+        'image_source': images,
+        'folds': folds,
+        'fold_source': folds,
+        'checkpoints': checkpoints,
+        'checkpoint_source': checkpoints,
+        'reference_path': reference_path,
+        'patient_map': patient_map,
+        'pooled_checkpoints': pooled_ckpts,
+        'pooled_metadata': pooled_meta,
+        'p0_run_id': p0_run_id,
+        'p0_run': p0_run,
+        'journal_outputs_root': journal_outputs_root,
+        'journal_output': journal_output,
+        'plan_path': plan_path,
+        'plan_lock_path': plan_lock_path,
+        'image_root_override': image_root_override,
+        'manifest_root_override': manifest_root_override,
+    }
+
+# %%
+def build_notebook_runtime_config(
+    mode: str = MODE,
+    explicit_output_dir: Optional[str] = OUTPUT_DIR,
+    run_tag: Optional[str] = RUN_TAG,
+) -> Dict[str, Any]:
+    explicit_overrides = {
+        'dr_root': THESIS_ROOT_OVERRIDE,
+        'inputs': INPUTS_OVERRIDE,
+        'outputs': OUTPUTS_OVERRIDE,
+        'work': WORK_OVERRIDE,
+        'images': IMAGE_SOURCE_OVERRIDE,
+        'folds': FOLD_SOURCE_OVERRIDE,
+        'checkpoints': CHECKPOINT_SOURCE_OVERRIDE,
+        'image_root_override': IMAGE_ROOT_OVERRIDE,
+        'manifest_root_override': MANIFEST_ROOT_OVERRIDE,
+        'patient_map': PATIENT_MAP_OVERRIDE,
+        'p0_run': P0_RUN_OVERRIDE,
+        'plan_path': PLAN_PATH_OVERRIDE,
+        'plan_lock_path': PLAN_LOCK_PATH_OVERRIDE,
+        'pooled_checkpoints': POOLED_CHECKPOINTS_OVERRIDE,
+        'pooled_metadata': POOLED_METADATA_OVERRIDE,
+    }
+    paths = resolve_runtime_paths(explicit_overrides=explicit_overrides)
+    outputs_dir = Path(paths['outputs']).resolve()
+    journal_root = Path(paths['journal_outputs_root']).resolve()
+    production_dir = (Path(paths['journal_output']).resolve() / 'production').resolve()
+
+    if explicit_output_dir is not None:
+        base_out = Path(explicit_output_dir).expanduser().resolve()
+    elif mode == 'smoke':
+        sub_name = f'smoke_TEST_ONLY_{run_tag}' if run_tag else 'smoke_TEST_ONLY'
+        base_out = (outputs_dir / 'mlwa_journal_TEST_ONLY' / '06_preflight_and_pilot' / sub_name).resolve()
+    elif mode == 'resource_benchmark':
+        sub_name = f'benchmark_{run_tag}' if run_tag else 'benchmark'
+        base_out = (outputs_dir / 'mlwa_journal_benchmarks' / '06_preflight_and_pilot' / sub_name).resolve()
+    else:
+        sub_name = f'{mode}_{run_tag}' if run_tag else mode
+        base_out = (Path(paths['journal_output']).resolve() / sub_name).resolve()
+
+    _validate_diagnostic_output_isolation(
+        mode, base_out, outputs_dir, journal_root, Path(paths['p0_run']), production_dir
+    )
+    _assert_drive_mounted_for_path(base_out)
+
+    return {
+        'mode': mode,
+        'smoke': mode == 'smoke',
+        'mount_drive_for_smoke': bool(MOUNT_DRIVE_FOR_SMOKE),
+        'run_tag': run_tag,
+        'in_colab': paths['in_colab'],
+        'drive_mounted': _DRIVE_MOUNTED,
+        'optional_repo_root': str(paths['optional_repo_root']) if paths['optional_repo_root'] is not None else None,
+        'thesis_root': str(paths['thesis_root']),
+        'inputs': str(paths['inputs']),
+        'outputs': str(paths['outputs']),
+        'work': str(paths['work']),
+        'image_source': str(paths['image_source']),
+        'fold_source': str(paths['fold_source']),
+        'checkpoint_source': str(paths['checkpoint_source']),
+        'reference_path': str(paths['reference_path']) if paths['reference_path'] is not None else None,
+        'patient_map': str(paths['patient_map']) if paths['patient_map'] is not None else None,
+        'p0_run_id': paths['p0_run_id'],
+        'p0_run': str(paths['p0_run']),
+        'pooled_checkpoints': str(paths['pooled_checkpoints']),
+        'pooled_metadata': str(paths['pooled_metadata']),
+        'plan_path': str(paths['plan_path']),
+        'plan_lock_path': str(paths['plan_lock_path']),
+        'image_root_override': str(paths['image_root_override']) if paths['image_root_override'] is not None else None,
+        'manifest_root_override': str(paths['manifest_root_override']) if paths['manifest_root_override'] is not None else None,
+        'journal_output': str(paths['journal_output']),
+        'mode_output_dir': str(base_out),
+        'stage_drive_dir_to_ssd': bool(STAGE_DRIVE_DIR_TO_SSD),
+        'dataloader_num_workers': int(DATALOADER_NUM_WORKERS),
+        'pin_memory': bool(PIN_MEMORY),
+        'pilot_warmup_steps': int(PILOT_WARMUP_STEPS),
+        'pilot_profile_steps': int(PILOT_PROFILE_STEPS),
+        'allow_cpu_pilot_diagnostic': bool(ALLOW_CPU_PILOT_DIAGNOSTIC),
+        'allow_cpu_benchmark_diagnostic': bool(ALLOW_CPU_BENCHMARK_DIAGNOSTIC),
+    }
+
+
+if __name__ == '__main__' and _running_in_notebook():
+    RUNTIME_CONFIG = build_notebook_runtime_config(MODE, OUTPUT_DIR, RUN_TAG)
+    print('Resolved runtime configuration:')
+    print(json.dumps(RUNTIME_CONFIG, indent=2))
+
+# %% [markdown]
+# ## 7. Scientific Constants and Configuration Contracts
+
+# %% [markdown]
+# ### Module `experiments.mlwa.constants`
+
+# %%
+"""Canonical constants, status codes, and portable environment resolution for MLWA journal experiments."""
+
+
+COHORT_ORDER: Tuple[str, ...] = ("aptos", "idrid", "messidor2", "ddr", "eyepacs", "deepdrid")
+CANONICAL_FOLD_TO_COHORT: Dict[int, str] = {i: c for i, c in enumerate(COHORT_ORDER)}
+COHORT_TO_FOLD: Dict[str, int] = {c: i for i, c in enumerate(COHORT_ORDER)}
+
+COHORT_LABELS: Dict[str, str] = {
+    "aptos": "APTOS 2019",
+    "idrid": "IDRiD",
+    "messidor2": "Messidor-2",
+    "ddr": "DDR",
+    "eyepacs": "EyePACS",
+    "deepdrid": "DeepDRiD",
+}
+
+PROB_COLS: Tuple[str, ...] = ("p0", "p1", "p2", "p3", "p4")
+THETA_COLS: Tuple[str, ...] = ("theta0", "theta1", "theta2", "theta3")
+TIE_TOL: float = 1e-12
+SCHEMA_VERSION: str = "mlwa_journal_v1"
+
+STATUS_PLANNED = "PLANNED"
+STATUS_PREFLIGHT_OK = "PREFLIGHT_OK"
+STATUS_PENDING_ASSETS = "PENDING_ASSETS"
+STATUS_RUNNING = "RUNNING"
+STATUS_INTERRUPTED = "INTERRUPTED"
+STATUS_FAILED = "FAILED"
+STATUS_COMPLETE = "COMPLETE"
+STATUS_DIAGNOSTIC_REPLAY = "DIAGNOSTIC_REPLAY"
+STATUS_SKIPPED_GATE_NOT_MET = "SKIPPED_GATE_NOT_MET"
+STATUS_TEST_ONLY = "TEST_ONLY"
+
+STATUS_CODES: Tuple[str, ...] = (
+    STATUS_PLANNED,
+    STATUS_PREFLIGHT_OK,
+    STATUS_PENDING_ASSETS,
+    STATUS_RUNNING,
+    STATUS_INTERRUPTED,
+    STATUS_FAILED,
+    STATUS_COMPLETE,
+    STATUS_DIAGNOSTIC_REPLAY,
+    STATUS_SKIPPED_GATE_NOT_MET,
+    STATUS_TEST_ONLY,
+)
+
+REQUIRED_PREDICTION_COLUMNS: Tuple[str, ...] = (
+    "study_id",
+    "protocol_id",
+    "run_id",
+    "experiment",
+    "config_id",
+    "architecture_id",
+    "head_type",
+    "objective_id",
+    "clm_link",
+    "fold_id",
+    "cohort",
+    "seed_train",
+    "split_role",
+    "epoch",
+    "checkpoint_sha256",
+    "image_key",
+    "image_id",
+    "patient_key",
+    "patient_identity_status",
+    "y_true",
+    *PROB_COLS,
+    "pred_native",
+    "s",
+    *THETA_COLS,
+    "feature_file",
+    "feature_row",
+    "manifest_sha256",
+    "preprocessing_id",
+    "schema_version",
+    "code_sha256",
+    "plan_sha256",
+)
+
+
 def is_colab_runtime() -> bool:
     """Detect Google Colab runtime cleanly via environment markers or loaded module."""
     return (
@@ -305,7 +780,7 @@ def resolve_runtime_paths(
     # Asset defaults compatible with Notebook 00 (supporting both ZIP archives and directories)
     img_zip_cand = inputs / "native_cropped.zip"
     img_dir_cand = inputs / "native_cropped"
-    default_images = img_zip_cand if (img_zip_cand.is_file() or colab or not img_dir_cand.is_dir()) else img_dir_cand
+    default_images = img_zip_cand if img_zip_cand.is_file() else (img_dir_cand if img_dir_cand.is_dir() else img_zip_cand)
     images = _pick_env_or_override(
         ovr.get("images") if ovr.get("images") is not None else ovr.get("image_source"),
         ("DR_IMAGES", "DR_IMAGE_SOURCE"),
@@ -325,7 +800,7 @@ def resolve_runtime_paths(
 
     ckpt_zip_cand = inputs / "checkpoints.zip"
     ckpt_dir_cand = inputs / "checkpoints"
-    default_ckpts = ckpt_zip_cand if (ckpt_zip_cand.is_file() or colab or not ckpt_dir_cand.is_dir()) else ckpt_dir_cand
+    default_ckpts = ckpt_zip_cand if ckpt_zip_cand.is_file() else (ckpt_dir_cand if ckpt_dir_cand.is_dir() else ckpt_zip_cand)
     checkpoints = _pick_env_or_override(
         ovr.get("checkpoints") if ovr.get("checkpoints") is not None else ovr.get("checkpoint_source"),
         ("DR_CHECKPOINTS", "DR_CHECKPOINT_SOURCE"),
@@ -409,181 +884,11 @@ def resolve_runtime_paths(
         "manifest_root_override": manifest_root_override,
     }
 
-# %%
-def build_notebook_runtime_config(
-    mode: str = MODE,
-    explicit_output_dir: Optional[str] = OUTPUT_DIR,
-    run_tag: Optional[str] = RUN_TAG,
-) -> Dict[str, Any]:
-    """Resolve and record runtime configuration following Notebook 00 Colab/Drive defaults."""
-    explicit_overrides = {
-        'dr_root': THESIS_ROOT_OVERRIDE,
-        'inputs': INPUTS_OVERRIDE,
-        'outputs': OUTPUTS_OVERRIDE,
-        'work': WORK_OVERRIDE,
-        'images': IMAGE_SOURCE_OVERRIDE,
-        'folds': FOLD_SOURCE_OVERRIDE,
-        'checkpoints': CHECKPOINT_SOURCE_OVERRIDE,
-        'image_root_override': IMAGE_ROOT_OVERRIDE,
-        'manifest_root_override': MANIFEST_ROOT_OVERRIDE,
-        'patient_map': PATIENT_MAP_OVERRIDE,
-        'p0_run': P0_RUN_OVERRIDE,
-        'plan_path': PLAN_PATH_OVERRIDE,
-        'plan_lock_path': PLAN_LOCK_PATH_OVERRIDE,
-        'pooled_checkpoints': POOLED_CHECKPOINTS_OVERRIDE,
-        'pooled_metadata': POOLED_METADATA_OVERRIDE,
-    }
-    paths = resolve_runtime_paths(explicit_overrides=explicit_overrides)
-    if explicit_output_dir is not None:
-        base_out = Path(explicit_output_dir).expanduser().resolve()
-    else:
-        sub_name = f'smoke_TEST_ONLY_{run_tag}' if (mode == 'smoke' and run_tag) else (
-            'smoke_TEST_ONLY' if mode == 'smoke' else (f'{mode}_{run_tag}' if run_tag else mode)
-        )
-        base_out = Path(paths['journal_output']).resolve() / sub_name
-
-    return {
-        'mode': mode,
-        'run_tag': run_tag,
-        'in_colab': paths['in_colab'],
-        'drive_mounted': _DRIVE_MOUNTED,
-        'optional_repo_root': str(paths['optional_repo_root']) if paths['optional_repo_root'] is not None else None,
-        'thesis_root': str(paths['thesis_root']),
-        'inputs': str(paths['inputs']),
-        'outputs': str(paths['outputs']),
-        'work': str(paths['work']),
-        'image_source': str(paths['image_source']),
-        'fold_source': str(paths['fold_source']),
-        'checkpoint_source': str(paths['checkpoint_source']),
-        'reference_path': str(paths['reference_path']) if paths['reference_path'] is not None else None,
-        'patient_map': str(paths['patient_map']) if paths['patient_map'] is not None else None,
-        'p0_run_id': paths['p0_run_id'],
-        'p0_run': str(paths['p0_run']),
-        'pooled_checkpoints': str(paths['pooled_checkpoints']),
-        'pooled_metadata': str(paths['pooled_metadata']),
-        'plan_path': str(paths['plan_path']),
-        'plan_lock_path': str(paths['plan_lock_path']),
-        'image_root_override': str(paths['image_root_override']) if paths['image_root_override'] is not None else None,
-        'manifest_root_override': str(paths['manifest_root_override']) if paths['manifest_root_override'] is not None else None,
-        'journal_output': str(paths['journal_output']),
-        'mode_output_dir': str(base_out),
-        'stage_drive_dir_to_ssd': bool(STAGE_DRIVE_DIR_TO_SSD),
-        'dataloader_num_workers': int(DATALOADER_NUM_WORKERS),
-        'pin_memory': bool(PIN_MEMORY),
-        'pilot_warmup_steps': int(PILOT_WARMUP_STEPS),
-        'pilot_profile_steps': int(PILOT_PROFILE_STEPS),
-        'allow_cpu_pilot_diagnostic': bool(ALLOW_CPU_PILOT_DIAGNOSTIC),
-    }
-
-
-if __name__ == '__main__' and _running_in_notebook():
-    RUNTIME_CONFIG = build_notebook_runtime_config(MODE, OUTPUT_DIR, RUN_TAG)
-    print('Resolved runtime configuration:')
-    print(json.dumps(RUNTIME_CONFIG, indent=2))
-
-# %% [markdown]
-# ## 7. Scientific Constants and Configuration Contracts
-
-# %% [markdown]
-# ### Module `experiments.mlwa.constants`
-
-# %%
-"""Canonical constants, status codes, and portable environment resolution for MLWA journal experiments."""
-
-
-import os
-import sys
-from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
-
-COHORT_ORDER: Tuple[str, ...] = ("aptos", "idrid", "messidor2", "ddr", "eyepacs", "deepdrid")
-CANONICAL_FOLD_TO_COHORT: Dict[int, str] = {i: c for i, c in enumerate(COHORT_ORDER)}
-COHORT_TO_FOLD: Dict[str, int] = {c: i for i, c in enumerate(COHORT_ORDER)}
-
-COHORT_LABELS: Dict[str, str] = {
-    "aptos": "APTOS 2019",
-    "idrid": "IDRiD",
-    "messidor2": "Messidor-2",
-    "ddr": "DDR",
-    "eyepacs": "EyePACS",
-    "deepdrid": "DeepDRiD",
-}
-
-PROB_COLS: Tuple[str, ...] = ("p0", "p1", "p2", "p3", "p4")
-THETA_COLS: Tuple[str, ...] = ("theta0", "theta1", "theta2", "theta3")
-TIE_TOL: float = 1e-12
-SCHEMA_VERSION: str = "mlwa_journal_v1"
-
-STATUS_PLANNED = "PLANNED"
-STATUS_PREFLIGHT_OK = "PREFLIGHT_OK"
-STATUS_PENDING_ASSETS = "PENDING_ASSETS"
-STATUS_RUNNING = "RUNNING"
-STATUS_INTERRUPTED = "INTERRUPTED"
-STATUS_FAILED = "FAILED"
-STATUS_COMPLETE = "COMPLETE"
-STATUS_DIAGNOSTIC_REPLAY = "DIAGNOSTIC_REPLAY"
-STATUS_SKIPPED_GATE_NOT_MET = "SKIPPED_GATE_NOT_MET"
-STATUS_TEST_ONLY = "TEST_ONLY"
-
-STATUS_CODES: Tuple[str, ...] = (
-    STATUS_PLANNED,
-    STATUS_PREFLIGHT_OK,
-    STATUS_PENDING_ASSETS,
-    STATUS_RUNNING,
-    STATUS_INTERRUPTED,
-    STATUS_FAILED,
-    STATUS_COMPLETE,
-    STATUS_DIAGNOSTIC_REPLAY,
-    STATUS_SKIPPED_GATE_NOT_MET,
-    STATUS_TEST_ONLY,
-)
-
-REQUIRED_PREDICTION_COLUMNS: Tuple[str, ...] = (
-    "study_id",
-    "protocol_id",
-    "run_id",
-    "experiment",
-    "config_id",
-    "architecture_id",
-    "head_type",
-    "objective_id",
-    "clm_link",
-    "fold_id",
-    "cohort",
-    "seed_train",
-    "split_role",
-    "epoch",
-    "checkpoint_sha256",
-    "image_key",
-    "image_id",
-    "patient_key",
-    "patient_identity_status",
-    "y_true",
-    *PROB_COLS,
-    "pred_native",
-    "s",
-    *THETA_COLS,
-    "feature_file",
-    "feature_row",
-    "manifest_sha256",
-    "preprocessing_id",
-    "schema_version",
-    "code_sha256",
-    "plan_sha256",
-)
-
 # %% [markdown]
 # ### Module `experiments.mlwa.config`
 
 # %%
 """Validated configuration dataclasses and deterministic hashing for MLWA journal runs."""
-
-
-import hashlib
-import json
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
 
 
 VALID_HEAD_TYPES = ("softmax", "clm", "coral", "corn")
@@ -668,16 +973,23 @@ class ObjectiveSpec:
     logit_adj_tau_train: float = 1.0
     galdran_lambda: float = 1.0
     galdran_power: int = 2
+    galdran_normalize_cost: bool = False
     allow_combined_rebalancing: bool = False
 
     def validate(self, model: ModelSpec, sampling_policy: str) -> None:
         if self.objective_id == "exp_mse":
             raise NotImplementedError(
-                "NEEDS_METHOD_SPEC: verify exact Stelter et al. (NLDL 2026) exp_MSE formula "
-                "from primary PMLR publication before enabling."
+                "BLOCKED_BY_REFERENCE (NEEDS_METHOD_SPEC): Stelter et al. (NLDL 2026, PMLR Vol. 307, "
+                "pp. 388-414; Trustworthy-AI-UU-NKI/Ordinal-DR-Grading: utils/losses.py) exp_MSE "
+                "exact equation and source code are not verified offline. Do not invent from name."
             )
         if self.objective_id not in VALID_OBJECTIVES:
             raise ValueError(f"Unsupported objective_id '{self.objective_id}'.")
+
+        if isinstance(self.galdran_power, bool) or self.galdran_power not in (1, 2):
+            raise ValueError(f"galdran_power must be 1 or 2, got {self.galdran_power!r}.")
+        if self.galdran_lambda < 0.0:
+            raise ValueError(f"galdran_lambda must be >= 0.0, got {self.galdran_lambda}.")
 
         is_softmax_obj = self.objective_id in (
             "softmax_ce",
@@ -873,16 +1185,6 @@ def build_factorial_cell_spec(cell: str, pretrained: bool = True) -> Tuple[str, 
 
 # %%
 """Draft/Frozen verification and reproducible locking for docs/mlwa/analysis_plan.md."""
-
-
-import argparse
-import hashlib
-import json
-import re
-import subprocess
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
 
 
 def _parse_plan_metadata(text: str) -> Dict[str, str]:
@@ -1118,17 +1420,14 @@ def inspect_analysis_plan_status(
 """Machine-readable experiment registry and expanded job matrix builder (unique jobs & reuse map)."""
 
 
-import json
-from pathlib import Path
-from typing import Any, Dict, List, Sequence
-
-
 def build_expanded_job_matrix(
     include_fallback: bool = False,
     seeds: Sequence[int] = (0, 1, 2),
+    confirm_seeds: Optional[Sequence[int]] = None,
 ) -> pd.DataFrame:
     """Enumerate every unique training/evaluation job with explicit reuse links and priority tier."""
     rows: List[Dict[str, Any]] = []
+    confirm_seed_list = tuple(confirm_seeds) if confirm_seeds is not None else tuple(seeds)
 
     def _add_lodo_jobs(
         experiment: str,
@@ -1140,9 +1439,11 @@ def build_expanded_job_matrix(
         clm_link: str,
         reuses_config_id: str = "",
         status: str = STATUS_PLANNED,
+        job_seeds: Optional[Sequence[int]] = None,
     ) -> None:
+        use_seeds = tuple(job_seeds) if job_seeds is not None else tuple(seeds)
         for fold_id, cohort in enumerate(COHORT_ORDER):
-            for seed in seeds:
+            for seed in use_seeds:
                 rows.append(
                     {
                         "job_id": f"{config_id}__f{fold_id}_{cohort}__s{seed}",
@@ -1198,7 +1499,7 @@ def build_expanded_job_matrix(
     _add_lodo_jobs("E4", "E4_cui_cb_ce", "mandatory", "primary_dual_branch", "softmax", "cui_cb_ce", "none")
     _add_lodo_jobs("E4", "E4_menon_logit_adj_ce", "mandatory", "primary_dual_branch", "softmax", "menon_logit_adj_ce", "none")
 
-    # E4 Optional Supplementary comparators
+    # E4 Optional Supplementary comparators (disabled by default; exp_mse quarantined as BLOCKED_BY_REFERENCE)
     _add_lodo_jobs("E4_supp", "E4_galdran_csr_ce", "recommended_optional", "primary_dual_branch", "softmax", "galdran_cost_sensitive_ce", "none")
 
     if include_fallback:
@@ -1206,10 +1507,176 @@ def build_expanded_job_matrix(
         _add_lodo_jobs("E2_fallback", "E2_FB_B_softmax_ce_qwk", "fallback", "global_resnet50_v1", "softmax", "softmax_ce_qwk", "none")
         _add_lodo_jobs("E2_fallback", "E2_FB_C_clm_cloglog_nll", "fallback", "global_resnet50_v1", "clm", "clm_nll", "cloglog")
         _add_lodo_jobs("E2_fallback", "E2_FB_D_clm_cloglog_nll_qwk", "fallback", "global_resnet50_v1", "clm", "clm_nll_qwk", "cloglog")
-        _add_lodo_jobs("E2_fallback_confirm", "E2_FB_CONFIRM_V2", "fallback", "primary_dual_branch", "softmax", "softmax_ce", "none")
-        _add_lodo_jobs("E2_fallback_confirm", "E2_FB_CONFIRM_V3", "fallback", "primary_dual_branch", "clm", "clm_nll_qwk", "cloglog")
+        _add_lodo_jobs(
+            "E2_fallback_confirm",
+            "E2_FB_CONFIRM_V2",
+            "fallback",
+            "primary_dual_branch",
+            "softmax",
+            "softmax_ce",
+            "none",
+            job_seeds=confirm_seed_list,
+        )
+        _add_lodo_jobs(
+            "E2_fallback_confirm",
+            "E2_FB_CONFIRM_V3",
+            "fallback",
+            "primary_dual_branch",
+            "clm",
+            "clm_nll_qwk",
+            "cloglog",
+            job_seeds=confirm_seed_list,
+        )
 
     return pd.DataFrame(rows)
+
+
+def audit_historical_seed42_compatibility() -> Dict[str, Any]:
+    """Formal audit proving historical DMIP seed=42 checkpoints cannot substitute for confirmation seeds."""
+    return {
+        "verdict": "INCOMPATIBLE_WITH_CONFIRMATION_SEEDS",
+        "historical_seed": 42,
+        "journal_seeds": [0, 1, 2],
+        "historical_seed42_reusable": False,
+        "mismatches": [
+            {
+                "key": "sampling_policy",
+                "historical_dmip_seed42": "quota_balanced (fold_*_train.csv balanced subsets)",
+                "mlwa_journal_protocol": "natural_source_train (patient-grouped 85/15 natural prevalence)",
+            },
+            {
+                "key": "objective_and_clm_numerics",
+                "historical_dmip_seed42": "legacy CLM clamp(-10, 4) and patched QWK schedule (1.2 -> 0.4)",
+                "mlwa_journal_protocol": "FP32 -expm1(-exp(u)) cloglog and symmetric 15-epoch linear QWK warmup (0.0 -> 0.4)",
+            },
+            {
+                "key": "per_epoch_source_val_and_g0",
+                "historical_dmip_seed42": "missing per-epoch source_val probabilities; P0 replay G0_STATUS=DIAGNOSTIC (118 PASS / 74 DISCREPANCY of 192 checks)",
+                "mlwa_journal_protocol": "per-epoch source_val probabilities saved after every epoch for post-hoc selection studies",
+            },
+            {
+                "key": "architecture_and_shared_init",
+                "historical_dmip_seed42": "legacy fusion_layer attribute without shared initial encoder+fusion SHA-256 across paired cells",
+                "mlwa_journal_protocol": "JournalDualBranchEncoder with identical verified shared encoder+fusion SHA-256 per (fold_id, seed_train)",
+            },
+        ],
+    }
+
+
+def build_workload_scenarios() -> Dict[str, Any]:
+    """Build non-fabricated Scenarios A-D plus separate non-training workload categories."""
+    df_default = build_expanded_job_matrix(include_fallback=True, seeds=(0, 1, 2), confirm_seeds=(0, 1, 2))
+    df_sec73 = build_expanded_job_matrix(include_fallback=True, seeds=(0, 1, 2), confirm_seeds=(0, 1))
+
+    e2_runs = int(len(df_default[df_default["experiment"] == "E2"]))
+    e2b_runs = int(len(df_default[df_default["experiment"] == "E2b"]))
+    e4_mandatory_runs = int(len(df_default[df_default["experiment"] == "E4"]))
+    e4_galdran_runs = int(len(df_default[df_default["config_id"] == "E4_galdran_csr_ce"]))
+    e4_expmse_blocked_runs = 18
+    fb_global_runs = int(len(df_default[df_default["experiment"] == "E2_fallback"]))
+    fb_confirm_2seed_runs = int(len(df_sec73[df_sec73["experiment"] == "E2_fallback_confirm"]))
+    fb_confirm_3seed_runs = int(len(df_default[df_default["experiment"] == "E2_fallback_confirm"]))
+
+    return {
+        "schema": "mlwa_workload_inventory_v1",
+        "benchmark_basis": "NOT_YET_BENCHMARKED_ON_TARGET_GPU",
+        "cost_policy": "NO_FABRICATED_GPU_HOURS_OR_USD",
+        "training_scenarios": {
+            "scenario_a_minimal_core": {
+                "label": "Scenario A — Minimal Core (E2 + E4 Mandatory)",
+                "components": {
+                    "E2_2x2_factorial_primary": e2_runs,
+                    "E4_mandatory_softmax_cui_menon": e4_mandatory_runs,
+                },
+                "reused_runs": {"E2_A_softmax_ce_reused_by_E4": 18},
+                "unique_gpu_training_runs": e2_runs + e4_mandatory_runs,
+                "executable_now_runs": e2_runs + e4_mandatory_runs,
+                "blocked_by_reference_runs": 0,
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "scenario_b_recommended": {
+                "label": "Scenario B — Recommended (E2 + E2b + E4 Mandatory)",
+                "components": {
+                    "E2_2x2_factorial_primary": e2_runs,
+                    "E2b_clm_logit_ablation": e2b_runs,
+                    "E4_mandatory_softmax_cui_menon": e4_mandatory_runs,
+                },
+                "reused_runs": {"E2_A_reused_by_E4": 18, "E2_D_reused_by_E2b": 18},
+                "unique_gpu_training_runs": e2_runs + e2b_runs + e4_mandatory_runs,
+                "executable_now_runs": e2_runs + e2b_runs + e4_mandatory_runs,
+                "blocked_by_reference_runs": 0,
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "scenario_c_extended": {
+                "label": "Scenario C — Extended (Scenario B + Optional Distance-Aware E4 Baselines)",
+                "components": {
+                    "E2_2x2_factorial_primary": e2_runs,
+                    "E2b_clm_logit_ablation": e2b_runs,
+                    "E4_mandatory_softmax_cui_menon": e4_mandatory_runs,
+                    "E4_optional_galdran_csr_ce": e4_galdran_runs,
+                    "E4_optional_exp_mse_BLOCKED_BY_REFERENCE": e4_expmse_blocked_runs,
+                },
+                "unique_gpu_training_runs": e2_runs + e2b_runs + e4_mandatory_runs + e4_galdran_runs + e4_expmse_blocked_runs,
+                "executable_now_runs": e2_runs + e2b_runs + e4_mandatory_runs + e4_galdran_runs,
+                "blocked_by_reference_runs": e4_expmse_blocked_runs,
+                "blocked_note": "Stelter et al. (NLDL 2026) exp_MSE (+18 runs) is BLOCKED_BY_REFERENCE until primary equation/code is verified.",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "scenario_d_fallback": {
+                "label": "Scenario D — Computational Fallback (Global ResNet-50 + Full-Arch Confirmation)",
+                "components": {
+                    "E2_fallback_global_resnet50": fb_global_runs,
+                    "E2_fallback_confirm_2seed_sec73": fb_confirm_2seed_runs,
+                    "E2_fallback_confirm_3seed_plan31": fb_confirm_3seed_runs,
+                },
+                "unique_gpu_training_runs_sec73_2seed": fb_global_runs + fb_confirm_2seed_runs,
+                "unique_gpu_training_runs_plan31_3seed": fb_global_runs + fb_confirm_3seed_runs,
+                "historical_seed42_reusable": False,
+                "historical_seed42_verdict": "INCOMPATIBLE_WITH_CONFIRMATION_SEEDS",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+        },
+        "non_training_categories": {
+            "inference_and_feature_extraction": {
+                "description": "Per-checkpoint target/source_val inference, probability caching, and 512-D latent feature extraction (z.npy) + pooled 5-head replay (PENDING_ASSETS).",
+                "notebooks": ["06_journal_preflight_and_pilot.ipynb", "07..09 (post-train eval)", "10_pooled_heads_completion.ipynb"],
+                "compute_device": "GPU preferred (CPU fallback possible for small caches)",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "head_only_training_e3": {
+                "description": "E3 Bounded Residual Correction (BRC) on frozen 512-D latent z — strictly gated by H3 (currently SKIPPED_GATE_NOT_MET).",
+                "notebooks": ["12_E3_bounded_residual.ipynb"],
+                "compute_device": "CPU or lightweight GPU (cached z.npy)",
+                "gate_status": STATUS_SKIPPED_GATE_NOT_MET,
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "statistical_and_cpu_analyses_e0_e1_e5_reports": {
+                "description": "Journal E0 decoders/CIBD, E1 linear probes + permutation controls, opt-in E5 Saerens EM/BBSE, hierarchical aggregation, bootstrap CIs, and manuscript reports.",
+                "notebooks": [
+                    "11_journal_decoders_and_probes.ipynb",
+                    "13_E5_unlabelled_prior_adaptation.ipynb",
+                    "15_journal_reports.ipynb",
+                ],
+                "compute_device": "CPU-only (no GPU training)",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+            "conditional_or_gated_e6": {
+                "description": "E6 External Ordinal Generality (gated by G2; currently GATE_ONLY_AWAITING_SCIENTIFIC_SPEC).",
+                "notebooks": ["14_E6_generality.ipynb"],
+                "compute_device": "Conditional (not allocated until G2 opens and external spec approved)",
+                "gate_status": "GATE_ONLY_AWAITING_SCIENTIFIC_SPEC",
+                "gpu_hours_estimate": "PENDING_GPU_BENCHMARK",
+                "estimated_cost_usd": "PENDING_GPU_BENCHMARK",
+            },
+        },
+    }
 
 
 def build_experiment_registry(include_fallback: bool = False) -> Dict[str, Any]:
@@ -1219,12 +1686,33 @@ def build_experiment_registry(include_fallback: bool = False) -> Dict[str, Any]:
         "e2b_recommended_unique_jobs": int(len(df[df["experiment"] == "E2b"])),
         "e4_mandatory_unique_jobs": int(len(df[df["experiment"] == "E4"])),
         "e4_supp_optional_jobs": int(len(df[df["experiment"] == "E4_supp"])),
+        "e4_blocked_by_reference_jobs": 18,
         "pilot_jobs": int(len(df[df["experiment"] == "PILOT"])),
         "total_mandatory_primary_gpu_jobs": int(len(df[(df["priority"] == "mandatory") & df["is_unique_training_job"]])),
     }
     return {
         "schema": "mlwa_experiment_registry_v1",
         "counts": summary_counts,
+        "verified_optional_baselines": {
+            "galdran_cost_sensitive_ce": {
+                "status": "VERIFIED_OPT_IN_DISABLED_BY_DEFAULT",
+                "reference": "Galdran et al. (MICCAI 2020, arXiv:2010.00291)",
+                "official_repo": "agaldran/cost_sensitive_loss_classification",
+                "planned_runs": 18,
+                "supports_normalize_cost": True,
+            }
+        },
+        "blocked_optional_baselines": {
+            "exp_mse": {
+                "status": "BLOCKED_BY_REFERENCE",
+                "reference": "Stelter et al. (NLDL 2026, PMLR Vol. 307, pp. 388-414)",
+                "official_repo": "Trustworthy-AI-UU-NKI/Ordinal-DR-Grading (utils/losses.py)",
+                "planned_runs_if_unblocked": 18,
+                "blocked_reason": "Verbatim equation and raw utils/losses.py unavailable offline; secondary summaries conflict.",
+            }
+        },
+        "fallback_audit": audit_historical_seed42_compatibility(),
+        "workload_scenarios": build_workload_scenarios(),
         "legacy_completed": {
             "P0_LODO": {"status": STATUS_DIAGNOSTIC_REPLAY, "run_dir": "result/p0_fp32_main_lodo_v1", "seed": 42},
             "P0_POOLED_5HEADS": {"status": STATUS_PENDING_ASSETS, "reason": "Missing trained 25-epoch checkpoints (local files are epoch=1 smoke)"},
@@ -1259,16 +1747,6 @@ def write_registry_artifacts(docs_dir: Path) -> Tuple[Path, Path]:
 
 # %%
 """Data, manifest, image-identity, archive staging, P0 cache, and prediction schema contracts."""
-
-
-import hashlib
-import json
-import os
-import shutil
-import zipfile
-from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from uuid import uuid4
 
 
 CANONICAL_MANIFEST_FILENAMES: Tuple[str, ...] = tuple(
@@ -2183,8 +2661,6 @@ with fine-grained local lesion features (e.g., from EfficientNet-B0 MIL)
 using a robust projection MLP with LayerNorm to prevent batch-size-1 instability.
 """
 
-from typing import Optional
-
 
 class DualBranchFusion(nn.Module):
     """Fuses global context and local lesion bag representations into a shared latent space.
@@ -2330,8 +2806,6 @@ Includes:
 - Ordinal NLL loss: Negative log-likelihood over reconstructed categorical probabilities.
 """
 
-from typing import Optional
-
 
 def coral_loss(
     rank_logits: torch.Tensor,
@@ -2467,8 +2941,6 @@ Mathematical Formulation:
     - Loss: Negative Log-Likelihood (NLL) + lambda * Continuous_QWK_Loss
 """
 
-from typing import Dict, Optional
-
 
 class CumulativeLinkModelQWKHead(nn.Module):
     """Cumulative Link Model (CLM) head with softplus cutpoints and clog-log link.
@@ -2586,8 +3058,6 @@ Reference:
     Pattern Recognition Letters, 140, 325-331.
 """
 
-from typing import Dict, Optional
-
 
 class CORALHead(nn.Module):
     """Consistent Rank Logits (CORAL) output head.
@@ -2657,8 +3127,6 @@ Reference:
     regression based on conditional probabilities. Pattern Recognition Letters, 152, 1-8.
 """
 
-from typing import Dict, Optional
-
 
 class CORNHead(nn.Module):
     """Conditional Ordinal Regression Neural Network (CORN) output head.
@@ -2720,8 +3188,6 @@ Includes:
 - SoftmaxCEHead: Baseline unconstrained categorical head with standard Cross-Entropy.
 - SoftmaxQWKHead: Multi-task categorical head with CE + continuous QWK loss and expected grade rounding.
 """
-
-from typing import Dict, Optional
 
 
 class SoftmaxCEHead(nn.Module):
@@ -2979,8 +3445,6 @@ class QuadrantTokenAggregator(nn.Module):
 # %%
 """Global Context stream for macroscopic retinal fundus feature representation."""
 
-from typing import Optional, Tuple
-
 
 class GlobalBranch(nn.Module):
     """Global Context Branch for whole-fundus feature extraction.
@@ -3073,8 +3537,6 @@ GlobalContextStream = GlobalBranch
 
 # %%
 """Local Multi-Instance Learning (MIL) stream with Dual Pooling."""
-
-from typing import Optional, Tuple
 
 
 class GatedAttentionPool(nn.Module):
@@ -3181,11 +3643,6 @@ class LocalMILBranch(nn.Module):
 
 # %%
 """Decoupled model, head, link, and checkpoint adapters for MLWA journal experiments."""
-
-
-import hashlib
-import math
-from typing import Any, Dict, List, Optional, Sequence
 
 
 LegacyCLMHead = CumulativeLinkModelQWKHead
@@ -3591,10 +4048,6 @@ class PooledResNet50StemProjAdapter(nn.Module):
 """Training objectives, symmetric QWK warmup, Cui CB-CE, Menon logit adjustment, and Galdran CSR."""
 
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
-
-
 @dataclass
 class ObjectiveOutput:
     total_loss: torch.Tensor
@@ -3699,10 +4152,20 @@ class JournalObjective(nn.Module):
                 "smoothing_used": smooth,
             }
 
-        # Precompute Galdran cost matrix M_{y, c} = |y - c|^p
+        # Precompute Galdran cost matrix M_{y, c} = |y - c|^p (with optional max-normalization)
         grid = torch.arange(5, dtype=torch.float32)
         cost_mat = torch.abs(grid.unsqueeze(1) - grid.unsqueeze(0)) ** float(spec.galdran_power)
+        if spec.galdran_normalize_cost:
+            cost_mat = cost_mat / cost_mat.max().clamp(min=1e-12)
         self.register_buffer("galdran_cost", cost_mat)
+        if spec.objective_id == "galdran_cost_sensitive_ce":
+            self.meta["galdran"] = {
+                "lambda": float(spec.galdran_lambda),
+                "power": int(spec.galdran_power),
+                "normalize_cost": bool(spec.galdran_normalize_cost),
+                "cost_matrix_max": float(cost_mat.max().item()),
+                "reference": "Galdran et al. (MICCAI 2020, arXiv:2010.00291; agaldran/cost_sensitive_loss_classification)",
+            }
 
     def compute(
         self,
@@ -3801,8 +4264,6 @@ class JournalObjective(nn.Module):
 
 # %%
 """Morphological Field-of-View (FOV) mask computation for fundus photographs."""
-
-from typing import Any, Optional, Tuple
 
 
 def compute_fov_mask(
@@ -3927,9 +4388,6 @@ def filter_features_by_fov(
 # %%
 """Cohort registry defining metadata, paths, and clinical protocol specifications."""
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional
-
 
 @dataclass(frozen=True)
 class CohortSpec:
@@ -4050,10 +4508,6 @@ def list_registered_cohorts() -> List[str]:
 # %%
 """Canonical metadata record schema and validation for harmonized fundus datasets."""
 
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
-
 
 @dataclass
 class MasterFundusRecord:
@@ -4147,9 +4601,6 @@ def validate_records(records: Union[List[MasterFundusRecord], pd.DataFrame]) -> 
 
 # %%
 """Sliding-window patch extraction and foreground anchor caching for local MIL."""
-
-from pathlib import Path
-from typing import List, Optional, Tuple, Union
 
 
 def compute_valid_anchors(
@@ -4375,9 +4826,6 @@ class ForegroundPatchCache:
 # %%
 """Fundus image preprocessing: circular ROI cropping and green channel enhancement."""
 
-from pathlib import Path
-from typing import Optional, Tuple, Union
-
 
 def crop_fundus_roi(
     img: np.ndarray,
@@ -4489,8 +4937,6 @@ def apply_clahe(img: np.ndarray, clip_limit: float = 2.0, tile_grid_size: Tuple[
 # %%
 """Augmentation and transformation pipelines for global and local patch streams."""
 
-from typing import Optional, Tuple
-
 
 def get_global_augmentations(img_size: int = 512, is_train: bool = True) -> A.Compose:
     """Constructs the Albumentations transformation pipeline for the Global Context branch.
@@ -4590,11 +5036,6 @@ class DualBranchTransform:
 # %%
 """Structured logging utilities for research experiments."""
 
-import logging
-import sys
-from pathlib import Path
-from typing import Optional
-
 
 def get_logger(name: str = "dr_eval", log_file: Optional[Path] = None, level: int = logging.INFO) -> logging.Logger:
     """Return a configured logger printing to stdout and optionally to a log file.
@@ -4635,9 +5076,6 @@ def get_logger(name: str = "dr_eval", log_file: Optional[Path] = None, level: in
 
 # %%
 """PyTorch Dataset implementations for dual-branch multi-scale diabetic retinopathy models."""
-
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 logger = get_logger(__name__)
@@ -4760,10 +5198,6 @@ class FundusDualBranchDataset(Dataset):
 
 # %%
 """Authoritative MLWA evaluation engine: metrics, RDR screening, hierarchical aggregation, contrasts, and CIs."""
-
-
-import warnings
-from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 def compute_decision_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, Any]:
@@ -5132,10 +5566,6 @@ def wilcoxon_six_cohort_summary(cohort_deltas: Sequence[float]) -> Dict[str, Any
 """Deterministic Bayes decoders, versioned CIBD selectors, stability bootstrap, and latent region math."""
 
 
-import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-
 SELECTOR_IDS = (
     "legacy_within1_1pp_v1",
     "journal_dual_guardrail_v1",
@@ -5416,7 +5846,6 @@ def compute_clm_decision_regions(
         cdf = 1.0 / (1.0 + np.exp(-np.clip(u, -60.0, 60.0)))
         analytic_median = th.copy()
     elif link == "probit":
-        from scipy.special import ndtr
         cdf = ndtr(u)
         analytic_median = th.copy()
     else:
@@ -5471,16 +5900,6 @@ def compute_clm_decision_regions(
 
 # %%
 """Epoch-boundary resumable trainer, RNG stream manager, shared encoder init, and pilot profiler."""
-
-
-import gc
-import os
-import random
-import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from uuid import uuid4
 
 
 @dataclass
@@ -6263,12 +6682,6 @@ def run_pilot_profile(
 """Shared Colab/local dataset, smoke-fixture, and workflow runner helpers for 06-15 scripts."""
 
 
-import hashlib
-import json
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-
 class SyntheticDRDataset(Dataset):
     """Deterministic tiny in-memory synthetic dataset used strictly in TEST_ONLY smoke/unit runs."""
 
@@ -6619,12 +7032,339 @@ def run_real_dataloader_sanity_check(
         )
     return {"status": "SANITY_OK", "folds_checked": list(folds), "batches": reports}
 
+
+def get_vcpu_count() -> int:
+    """Return effective vCPU count, honoring Linux cgroup CPU quota when present."""
+    host_cpus = int(os.cpu_count() or 1)
+    if platform.system().lower() == "linux":
+        try:
+            cg2 = Path("/sys/fs/cgroup/cpu.max")
+            if cg2.is_file():
+                parts = cg2.read_text(encoding="utf-8").strip().split()
+                if len(parts) == 2 and parts[0] != "max":
+                    quota = int(parts[0])
+                    period = max(1, int(parts[1]))
+                    if quota > 0:
+                        return max(1, min(host_cpus, int(round(quota / float(period)))))
+            q_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+            p_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+            if q_p.is_file() and p_p.is_file():
+                quota = int(q_p.read_text(encoding="utf-8").strip())
+                period = max(1, int(p_p.read_text(encoding="utf-8").strip()))
+                if quota > 0:
+                    return max(1, min(host_cpus, int(round(quota / float(period)))))
+        except Exception:
+            pass
+    return host_cpus
+
+
+def _read_linux_proc_stat_totals() -> Optional[Tuple[int, int]]:
+    try:
+        line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+        parts = [int(x) for x in line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        return idle, total
+    except Exception:
+        return None
+
+
+def _read_windows_system_times() -> Optional[Tuple[int, int]]:
+    try:
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        def _ft_to_int(ft: _FILETIME) -> int:
+            return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+        k32 = ctypes.windll.kernel32
+        k32.GetSystemTimes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        k32.GetSystemTimes.restype = ctypes.c_int
+        ft_idle, ft_kernel, ft_user = _FILETIME(), _FILETIME(), _FILETIME()
+        ok = k32.GetSystemTimes(ctypes.byref(ft_idle), ctypes.byref(ft_kernel), ctypes.byref(ft_user))
+        if not ok:
+            return None
+        idle = _ft_to_int(ft_idle)
+        total = _ft_to_int(ft_kernel) + _ft_to_int(ft_user)
+        return idle, total
+    except Exception:
+        return None
+
+
+def sample_cpu_utilization_percent(interval_sec: float = 0.05) -> Dict[str, Any]:
+    """Sample host CPU utilization percentage using stdlib/ctypes with zero extra dependencies."""
+    vcpus = get_vcpu_count()
+    sys_name = platform.system().lower()
+    sleep_s = max(0.01, float(interval_sec))
+    if sys_name == "linux":
+        s1 = _read_linux_proc_stat_totals()
+        time.sleep(sleep_s)
+        s2 = _read_linux_proc_stat_totals()
+        if s1 is not None and s2 is not None and s2[1] > s1[1]:
+            d_idle = max(0, s2[0] - s1[0])
+            d_tot = s2[1] - s1[1]
+            pct = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / float(d_tot)))))
+            return {"vcpu_count": vcpus, "cpu_util_percent": round(pct, 2), "method": "linux_proc_stat"}
+    elif sys_name == "windows":
+        s1 = _read_windows_system_times()
+        time.sleep(sleep_s)
+        s2 = _read_windows_system_times()
+        if s1 is not None and s2 is not None and s2[1] > s1[1]:
+            d_idle = max(0, s2[0] - s1[0])
+            d_tot = s2[1] - s1[1]
+            pct = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / float(d_tot)))))
+            return {"vcpu_count": vcpus, "cpu_util_percent": round(pct, 2), "method": "windows_get_system_times"}
+    return {"vcpu_count": vcpus, "cpu_util_percent": None, "method": "unavailable"}
+
+
+def _linux_pid_rss_mb(pid: int) -> float:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                kb = int(line.split()[1])
+                return kb / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _linux_process_tree_pids(root_pid: int) -> List[int]:
+    seen: List[int] = [root_pid]
+    frontier: List[int] = [root_pid]
+    for _ in range(64):
+        if not frontier:
+            break
+        nxt: List[int] = []
+        for pid in frontier:
+            task_dir = Path(f"/proc/{pid}/task")
+            if not task_dir.is_dir():
+                continue
+            for tid_dir in task_dir.iterdir():
+                ch_file = tid_dir / "children"
+                if ch_file.is_file():
+                    try:
+                        for tok in ch_file.read_text(encoding="utf-8").split():
+                            cpid = int(tok)
+                            if cpid not in seen:
+                                seen.append(cpid)
+                                nxt.append(cpid)
+                    except Exception:
+                        pass
+        frontier = nxt
+    return seen
+
+
+def sample_host_ram_mb() -> Dict[str, Any]:
+    """Return process RSS, process-tree RSS, and host system RAM metrics in MB."""
+    sys_name = platform.system().lower()
+    pid = os.getpid()
+    if sys_name == "linux":
+        proc_rss = _linux_pid_rss_mb(pid)
+        tree_pids = _linux_process_tree_pids(pid)
+        tree_rss = sum(_linux_pid_rss_mb(p) for p in tree_pids)
+        tot_mb: Optional[float] = None
+        avail_mb: Optional[float] = None
+        used_mb: Optional[float] = None
+        try:
+            kv: Dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                parts = line.split(":")
+                if len(parts) == 2:
+                    kv[parts[0].strip()] = int(parts[1].strip().split()[0])
+            if "MemTotal" in kv:
+                tot_mb = kv["MemTotal"] / 1024.0
+            if "MemAvailable" in kv:
+                avail_mb = kv["MemAvailable"] / 1024.0
+            if tot_mb is not None and avail_mb is not None:
+                used_mb = max(0.0, tot_mb - avail_mb)
+        except Exception:
+            pass
+        return {
+            "process_rss_mb": round(proc_rss, 2),
+            "process_tree_rss_mb": round(max(proc_rss, tree_rss), 2),
+            "process_tree_count": len(tree_pids),
+            "system_ram_used_mb": round(used_mb, 2) if used_mb is not None else None,
+            "system_ram_total_mb": round(tot_mb, 2) if tot_mb is not None else None,
+            "system_ram_available_mb": round(avail_mb, 2) if avail_mb is not None else None,
+        }
+    if sys_name == "windows":
+        proc_rss = 0.0
+        tot_mb = None
+        avail_mb = None
+        used_mb = None
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                proc_rss = float(pmc.WorkingSetSize) / (1024.0 * 1024.0)
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+            k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+            ms = _MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                tot_mb = float(ms.ullTotalPhys) / (1024.0 * 1024.0)
+                avail_mb = float(ms.ullAvailPhys) / (1024.0 * 1024.0)
+                used_mb = max(0.0, tot_mb - avail_mb)
+        except Exception:
+            pass
+        return {
+            "process_rss_mb": round(proc_rss, 2),
+            "process_tree_rss_mb": round(proc_rss, 2),
+            "process_tree_count": 1,
+            "system_ram_used_mb": round(used_mb, 2) if used_mb is not None else None,
+            "system_ram_total_mb": round(tot_mb, 2) if tot_mb is not None else None,
+            "system_ram_available_mb": round(avail_mb, 2) if avail_mb is not None else None,
+        }
+    return {
+        "process_rss_mb": 0.0,
+        "process_tree_rss_mb": 0.0,
+        "process_tree_count": 1,
+        "system_ram_used_mb": None,
+        "system_ram_total_mb": None,
+        "system_ram_available_mb": None,
+    }
+
+
+def query_gpu_telemetry() -> Dict[str, Any]:
+    """Query CUDA peak memory and best-effort nvidia-smi GPU utilization percent."""
+    cuda_ok = bool(torch.cuda.is_available())
+    gpu_name = torch.cuda.get_device_name(0) if cuda_ok else None
+    alloc_peak = float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)) if cuda_ok else None
+    res_peak = float(torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)) if cuda_ok else None
+    gpu_util: Optional[float] = None
+    mem_used: Optional[float] = None
+    mem_total: Optional[float] = None
+    method = "torch_cuda_only" if cuda_ok else "no_cuda"
+    if cuda_ok:
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            first = out.splitlines()[0] if out else ""
+            parts = [p.strip() for p in first.split(",")]
+            if len(parts) >= 3:
+                gpu_util = float(parts[0])
+                mem_used = float(parts[1])
+                mem_total = float(parts[2])
+                method = "torch_cuda_and_nvidia_smi"
+        except Exception:
+            pass
+    return {
+        "cuda_available": cuda_ok,
+        "gpu_name": gpu_name,
+        "gpu_util_percent": round(gpu_util, 2) if gpu_util is not None else None,
+        "gpu_mem_used_mb": round(mem_used, 2) if mem_used is not None else None,
+        "gpu_mem_total_mb": round(mem_total, 2) if mem_total is not None else None,
+        "torch_allocated_peak_mb": round(alloc_peak, 2) if alloc_peak is not None else None,
+        "torch_reserved_peak_mb": round(res_peak, 2) if res_peak is not None else None,
+        "query_method": method,
+    }
+
+
+def estimate_unit_storage_mb(
+    arch_id: str,
+    n_epochs: int = 30,
+    n_val_images: int = 8000,
+    n_target_images: int = 10000,
+    feature_dim: int = 512,
+) -> Dict[str, Any]:
+    """Deterministic analytical storage estimate per completed training unit (in MB)."""
+    params_m = 24.6 if arch_id == "global_resnet50_v1" else 52.0
+    ckpt_best_mb = params_m * 4.0
+    ckpt_last_mb = params_m * 12.0
+    val_epochs_mb = (max(1, int(n_epochs)) * max(1, int(n_val_images)) * 140.0) / (1024.0 * 1024.0)
+    z_cache_mb = ((max(1, int(n_val_images)) + max(1, int(n_target_images))) * int(feature_dim) * 4.0) / (1024.0 * 1024.0)
+    final_preds_mb = ((max(1, int(n_val_images)) + max(1, int(n_target_images))) * 180.0) / (1024.0 * 1024.0)
+    provenance_mb = 1.0
+    total_mb = ckpt_best_mb + ckpt_last_mb + val_epochs_mb + z_cache_mb + final_preds_mb + provenance_mb
+    return {
+        "arch_id": arch_id,
+        "checkpoint_best_mb": round(ckpt_best_mb, 2),
+        "checkpoint_last_mb": round(ckpt_last_mb, 2),
+        "source_val_epochs_mb": round(val_epochs_mb, 2),
+        "feature_cache_z_mb": round(z_cache_mb, 2),
+        "final_predictions_mb": round(final_preds_mb, 2),
+        "provenance_json_mb": round(provenance_mb, 2),
+        "estimated_unit_storage_mb": round(total_mb, 2),
+        "estimation_basis": "analytical_formula_pending_measured_serialization",
+    }
+
+
+def build_diagnostic_sweep_configs(
+    base_cfg: JournalExperimentConfig,
+    sweep_pairs: Sequence[Tuple[int, int]],
+) -> List[Dict[str, Any]]:
+    """Build non-mutating diagnostic (batch_size, num_workers) sweep configs from a production config."""
+    out: List[Dict[str, Any]] = []
+    for bs, nw in sweep_pairs:
+        bs_i = int(bs)
+        nw_i = int(nw)
+        if bs_i <= 0 or nw_i < 0:
+            raise ValueError(f"Invalid diagnostic sweep pair (batch_size={bs_i}, num_workers={nw_i}).")
+        cloned_train = replace(base_cfg.training, batch_size=bs_i)
+        cloned_cfg = replace(
+            base_cfg,
+            run_id=f"{base_cfg.run_id}__diag_bs{bs_i}_nw{nw_i}",
+            training=cloned_train,
+            is_test_only=True,
+        )
+        cloned_cfg.validate()
+        out.append(
+            {
+                "batch_size": bs_i,
+                "num_workers": nw_i,
+                "config": cloned_cfg,
+                "diagnostic_only": True,
+                "production_batch_size": int(base_cfg.training.batch_size),
+            }
+        )
+    return out
+
 # %% [markdown]
 # ## 12. Real Asset Staging and Validation
 
 # %%
 def _audit_pooled_metadata_dir(pooled_metadata_dir: Optional[Path]) -> Dict[str, Any]:
-    """Audit optional pooled 5-head metadata files if a directory is supplied."""
     expected_files = ('train_balanced_metadata.csv', 'val_metadata.csv', 'test_metadata.csv')
     if pooled_metadata_dir is None:
         return {'status': 'NOT_CONFIGURED', 'dir': None, 'files': {}}
@@ -6653,7 +7393,11 @@ def _audit_pooled_metadata_dir(pooled_metadata_dir: Optional[Path]) -> Dict[str,
 
     overlap_pairs = {}
     if all(fn in seen_keys for fn in expected_files):
-        for a, b in [('train_balanced_metadata.csv', 'val_metadata.csv'), ('train_balanced_metadata.csv', 'test_metadata.csv'), ('val_metadata.csv', 'test_metadata.csv')]:
+        for a, b in [
+            ('train_balanced_metadata.csv', 'val_metadata.csv'),
+            ('train_balanced_metadata.csv', 'test_metadata.csv'),
+            ('val_metadata.csv', 'test_metadata.csv'),
+        ]:
             ov = len(seen_keys[a] & seen_keys[b])
             overlap_pairs[f'{a}__vs__{b}'] = ov
             if ov > 0:
@@ -6668,7 +7412,6 @@ def _audit_pooled_metadata_dir(pooled_metadata_dir: Optional[Path]) -> Dict[str,
 
 
 def _audit_pooled_checkpoints_dir(pooled_checkpoints_dir: Optional[Path]) -> Dict[str, Any]:
-    """Strict audit of optional pooled 5-head checkpoints (requires strict load + trained epochs)."""
     head_filenames = {
         'Softmax_CE': ('resnet50_softmax_ce_best.pth', 'softmax_ce_best.pth'),
         'Softmax_QWK': ('resnet50_softmax_qwk_best.pth', 'softmax_qwk_best.pth'),
@@ -6739,17 +7482,14 @@ def run_preflight_audit(
     allow_draft_plan_audit: bool = True,
     show_progress: bool = False,
 ) -> Dict[str, Any]:
-    """Evidence-based, non-destructive preflight audit across manifests, images, P0 cache, pooled assets, and plan."""
     out = Path(output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     ws = Path(workspace).resolve() if workspace is not None else (out / '_staging_workspace')
 
-    # 1. Analysis plan inspection (never auto-freezes/edits/fabricates)
     plan_status = inspect_analysis_plan_status(plan_path, plan_lock_path)
     if not plan_status['frozen_verified'] and not allow_draft_plan_audit:
         raise RuntimeError(f"Plan guard blocked preflight: {plan_status['reason']}")
 
-    # 2. Required LODO manifests + optional image staging/validation
     manifest_audit = None
     manifest_error = None
     resolved_manifest_root: Optional[Path] = None
@@ -6793,11 +7533,9 @@ def run_preflight_audit(
         except Exception as exc:
             manifest_error = repr(exc)
 
-    # 3. Historical P0 cache audit (Notebook 00 format)
     p0_audit = audit_p0_cache_status(p0_dir, require_features=True)
     atomic_write_json(out / 'p0_cache_audit.json', p0_audit)
 
-    # 4. Optional pooled 5-head checkpoints and metadata audit
     pooled_ckpt_report = _audit_pooled_checkpoints_dir(pooled_checkpoints_dir)
     pooled_meta_report = _audit_pooled_metadata_dir(pooled_metadata_dir)
     pooled_ready = (pooled_ckpt_report['status'] == 'VALIDATED') and (pooled_meta_report['status'] == 'VALIDATED')
@@ -6808,11 +7546,9 @@ def run_preflight_audit(
     }
     atomic_write_json(out / 'pooled_asset_audit.json', pooled_audit)
 
-    # 5. Expanded experiment job matrix
     jobs_df = build_expanded_job_matrix(include_fallback=True)
     jobs_df.to_csv(out / 'expanded_job_matrix.csv', index=False)
 
-    # 6. Evidence-based asset inventory & readiness flags
     ref_present = bool(reference_path is not None and Path(reference_path).is_file())
     manifests_valid = bool(manifest_audit is not None and manifest_error is None)
     images_valid = bool(manifests_valid and resolved_images_root is not None and resolved_images_root.is_dir())
@@ -6842,7 +7578,6 @@ def run_preflight_audit(
     if not ref_present:
         missing_optional.append('reference_summary_json (MISSING)')
 
-    # Overall status semantics: never report PREFLIGHT_OK when required manifests are missing or any audit errored
     if manifest_error is not None or p0_audit['status'] == 'INVALID' or (img_source_exists and not images_valid):
         overall_status = STATUS_FAILED if manifest_error is not None else STATUS_PENDING_ASSETS
     elif not manifests_valid:
@@ -6858,6 +7593,7 @@ def run_preflight_audit(
         'preflight_audit_complete': overall_status == STATUS_PREFLIGHT_OK,
         'pilot_ready': bool(manifests_valid and images_valid and plan_status['frozen_verified']),
         'production_ready': bool(manifests_valid and images_valid and plan_status['frozen_verified']),
+        'resource_benchmark_ready': bool(manifests_valid and images_valid),
         'p0_ready': bool(p0_audit['ok']),
         'pooled_ready': pooled_ready,
     }
@@ -6916,7 +7652,6 @@ def verify_real_pilot_dataloaders(
     pin_memory: bool = PIN_MEMORY,
     patient_map: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Fetch one real training batch from each pilot fold to verify shapes, dtypes, masks, and paths."""
     rep = run_real_dataloader_sanity_check(
         folds_dir=Path(folds_dir),
         images_root=Path(images_root),
@@ -6933,6 +7668,322 @@ def verify_real_pilot_dataloaders(
 # ## 14. Mode-Specific Workflow Execution
 
 # %%
+def _build_nb06_benchmark_config(
+    target_key: str,
+    fold_id: int,
+    *,
+    pretrained: bool,
+    device: str,
+) -> JournalExperimentConfig:
+    cohort = CANONICAL_FOLD_TO_COHORT[int(fold_id)]
+    amp = 'none' if device == 'cpu' else 'auto'
+    tspec = TrainingSpec(epochs=30, batch_size=12, amp_mode=amp)
+    key = target_key.strip()
+    if key in ('E2_A', 'E2_B', 'E2_C', 'E2_D'):
+        cell = key.split('_')[1]
+        cfg_id, mbase, ospec = build_factorial_cell_spec(cell, pretrained=pretrained)
+        return JournalExperimentConfig(
+            study_id='BENCHMARK_ONLY', protocol_id='mlwa_journal_v1', run_id='nb06_resource_benchmark',
+            experiment='E2', config_id=cfg_id, fold_id=int(fold_id), cohort=cohort,
+            seeds=SeedConfig(seed_train=0), model=mbase, objective=ospec, training=tspec, is_test_only=True,
+        )
+    if key == 'E2b_logit':
+        return JournalExperimentConfig(
+            study_id='BENCHMARK_ONLY', protocol_id='mlwa_journal_v1', run_id='nb06_resource_benchmark',
+            experiment='E2b', config_id='E2b_clm_logit_nll_qwk', fold_id=int(fold_id), cohort=cohort,
+            seeds=SeedConfig(seed_train=0),
+            model=ModelSpec(head_type='clm', clm_link='logit', pretrained=pretrained),
+            objective=ObjectiveSpec(objective_id='clm_nll_qwk', use_qwk=True, target_qwk_weight=0.4, qwk_warmup_epochs=15),
+            training=tspec, is_test_only=True,
+        )
+    if key == 'E4_cui':
+        return JournalExperimentConfig(
+            study_id='BENCHMARK_ONLY', protocol_id='mlwa_journal_v1', run_id='nb06_resource_benchmark',
+            experiment='E4', config_id='E4_cui_cb_ce', fold_id=int(fold_id), cohort=cohort,
+            seeds=SeedConfig(seed_train=0),
+            model=ModelSpec(head_type='softmax', clm_link='none', pretrained=pretrained),
+            objective=ObjectiveSpec(objective_id='cui_cb_ce', cui_beta=0.9999),
+            training=tspec, is_test_only=True,
+        )
+    if key == 'E4_menon':
+        return JournalExperimentConfig(
+            study_id='BENCHMARK_ONLY', protocol_id='mlwa_journal_v1', run_id='nb06_resource_benchmark',
+            experiment='E4', config_id='E4_menon_logit_adj_ce', fold_id=int(fold_id), cohort=cohort,
+            seeds=SeedConfig(seed_train=0),
+            model=ModelSpec(head_type='softmax', clm_link='none', pretrained=pretrained),
+            objective=ObjectiveSpec(objective_id='menon_logit_adj_ce', logit_adj_tau_train=1.0),
+            training=tspec, is_test_only=True,
+        )
+    if key == 'E4_galdran':
+        return JournalExperimentConfig(
+            study_id='BENCHMARK_ONLY', protocol_id='mlwa_journal_v1', run_id='nb06_resource_benchmark',
+            experiment='E4_supp', config_id='E4_galdran_csr_ce', fold_id=int(fold_id), cohort=cohort,
+            seeds=SeedConfig(seed_train=0),
+            model=ModelSpec(head_type='softmax', clm_link='none', pretrained=pretrained),
+            objective=ObjectiveSpec(objective_id='galdran_cost_sensitive_ce', galdran_lambda=1.0, galdran_power=2),
+            training=tspec, is_test_only=True,
+        )
+    if key == 'E2_FB_A':
+        return JournalExperimentConfig(
+            study_id='BENCHMARK_ONLY', protocol_id='mlwa_journal_v1', run_id='nb06_resource_benchmark',
+            experiment='E2_fallback', config_id='E2_FB_A_softmax_ce', fold_id=int(fold_id), cohort=cohort,
+            seeds=SeedConfig(seed_train=0),
+            model=ModelSpec(
+                architecture_id='global_resnet50_v1', head_type='softmax', clm_link='none', pretrained=pretrained,
+                use_local_branch=False, use_nonlocal=False, use_quadrant_tokens=False, use_cbam=False,
+            ),
+            objective=ObjectiveSpec(objective_id='softmax_ce'),
+            training=tspec, is_test_only=True,
+        )
+    if key == 'exp_mse':
+        ObjectiveSpec(objective_id='exp_mse').validate(ModelSpec(pretrained=False), 'natural_source_train')
+    raise ValueError(f'Unknown NB06 benchmark target: {target_key!r}')
+
+
+def run_unified_resource_benchmark(
+    output_dir: Path,
+    *,
+    folds_dir: Optional[Path] = None,
+    image_source: Optional[Path] = None,
+    plan_path: Optional[Path] = None,
+    plan_lock_path: Optional[Path] = None,
+    workspace: Optional[Path] = None,
+    manifest_root_override: Optional[Path] = None,
+    image_root_override: Optional[Path] = None,
+    patient_map: Optional[Path] = None,
+    targets: Sequence[str] = tuple(BENCHMARK_TARGETS),
+    folds: Sequence[int] = tuple(BENCHMARK_FOLDS),
+    sweep_pairs: Sequence[Tuple[int, int]] = tuple(DIAGNOSTIC_SWEEP_PAIRS),
+    device: str = 'auto',
+    num_workers: int = DATALOADER_NUM_WORKERS,
+    pin_memory: bool = PIN_MEMORY,
+    n_warmup_steps: int = BENCHMARK_WARMUP_STEPS,
+    n_profile_steps: int = BENCHMARK_PROFILE_STEPS,
+    pretrained: bool = BENCHMARK_PRETRAINED,
+    allow_cpu_diagnostic: bool = ALLOW_CPU_BENCHMARK_DIAGNOSTIC,
+    stage_dir_to_ssd: bool = False,
+    show_progress: bool = True,
+) -> Dict[str, Any]:
+    out = Path(output_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    ws = Path(workspace).resolve() if workspace is not None else (out / '_staging_workspace')
+    plan_status = inspect_analysis_plan_status(plan_path, plan_lock_path)
+
+    is_cuda = torch.cuda.is_available() and (device == 'auto' or str(device).startswith('cuda'))
+    if not is_cuda and not allow_cpu_diagnostic:
+        raise RuntimeError(
+            'resource_benchmark requires a CUDA GPU unless ALLOW_CPU_BENCHMARK_DIAGNOSTIC=True '
+            '(CPU diagnostic must never be extrapolated to GPU cost).'
+        )
+    dev = 'cuda' if is_cuda else 'cpu'
+
+    has_fold_src = (manifest_root_override is not None and Path(manifest_root_override).exists()) or (
+        folds_dir is not None and Path(folds_dir).exists()
+    )
+    has_img_src = (image_root_override is not None and Path(image_root_override).exists()) or (
+        image_source is not None and Path(image_source).exists()
+    )
+    if not has_fold_src or not has_img_src:
+        res_pending = {
+            'status': STATUS_PENDING_ASSETS,
+            'allow_draft_plan_benchmark': True,
+            'plan_status': plan_status,
+            'reason': f'Missing real manifests or images (folds_dir={folds_dir}, image_source={image_source}).',
+        }
+        atomic_write_json(out / 'resource_benchmark_summary.json', res_pending)
+        return res_pending
+
+    t_st0 = time.perf_counter()
+    resolved = resolve_assets(
+        fold_source=Path(folds_dir) if folds_dir is not None else Path(manifest_root_override),
+        image_source=image_source if image_root_override is None else None,
+        workspace=ws,
+        manifest_root_override=manifest_root_override,
+        image_root_override=image_root_override,
+        patient_map=patient_map,
+        stage_dir_to_ssd=stage_dir_to_ssd,
+        folds=folds,
+        show_progress=show_progress,
+    )
+    staging_s = time.perf_counter() - t_st0
+    mroot = Path(resolved['manifest_root'])
+    iroot = Path(resolved['images_root'])
+    atomic_write_json(out / 'resolved_assets.json', resolved)
+
+    bench_path = out / 'resource_benchmark_summary.json'
+    records: List[Dict[str, Any]] = []
+    sweep_records: List[Dict[str, Any]] = []
+    n_oom = 0
+    n_fail = 0
+    n_blocked = 0
+    n_cpu = 0
+    n_ok = 0
+
+    for tkey in targets:
+        if tkey.strip() == 'exp_mse':
+            n_blocked += 1
+            records.append({
+                'target_key': 'exp_mse',
+                'status': 'BLOCKED_BY_REFERENCE',
+                'reason': 'Stelter et al. (NLDL 2026, PMLR Vol. 307) exp_MSE equation/code unverified offline.',
+            })
+            atomic_write_json(bench_path, {
+                'status': 'RESOURCE_BENCHMARK_PARTIAL',
+                'allow_draft_plan_benchmark': True,
+                'plan_status': plan_status,
+                'records': records,
+                'diagnostic_sweeps': sweep_records,
+            })
+            continue
+        for fid in folds:
+            cfg = _build_nb06_benchmark_config(tkey, int(fid), pretrained=pretrained, device=dev)
+            storage_est = estimate_unit_storage_mb(cfg.model.architecture_id, n_epochs=cfg.training.epochs)
+            cpu_snap = sample_cpu_utilization_percent(interval_sec=0.03)
+            ram_snap = sample_host_ram_mb()
+            gpu_snap = query_gpu_telemetry()
+            oom_err = None
+            gen_err = None
+            pilot_out: Optional[Dict[str, Any]] = None
+            try:
+                loader, _, _, nat_counts, _, _ = prepare_real_fold_loaders(
+                    folds_dir=mroot, images_root=iroot, cfg=cfg,
+                    num_workers=num_workers, pin_memory=pin_memory and is_cuda, patient_map=patient_map,
+                )
+                model = JournalGradingModel(cfg.model)
+                obj = JournalObjective(cfg.objective, natural_train_counts=nat_counts)
+                pilot_out = run_pilot_profile(
+                    cfg=cfg, model=model, objective=obj, loader=loader,
+                    n_train_images_full=int(nat_counts.sum()),
+                    output_path=out / f'bench_{tkey}_fold_{fid}_{cfg.cohort}.json',
+                    device=dev, n_profile_steps=int(n_profile_steps), n_warmup_steps=int(n_warmup_steps),
+                )
+                del model, obj, loader
+            except Exception as exc:
+                msg = str(exc).lower()
+                if isinstance(exc, torch.cuda.OutOfMemoryError) or ('out of memory' in msg):
+                    oom_err = str(exc)
+                else:
+                    gen_err = repr(exc)
+            finally:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            if oom_err is not None:
+                st = 'CUDA_OOM'
+                n_oom += 1
+            elif gen_err is not None:
+                st = 'FAILED'
+                n_fail += 1
+            elif not is_cuda:
+                st = 'DIAGNOSTIC_CPU_ONLY'
+                n_cpu += 1
+            else:
+                st = 'BENCHMARK_OK'
+                n_ok += 1
+
+            ram_after = sample_host_ram_mb()
+            gpu_after = query_gpu_telemetry()
+            rec = {
+                'target_key': tkey,
+                'config_id': cfg.config_id,
+                'architecture_id': cfg.model.architecture_id,
+                'fold_id': int(fid),
+                'cohort': cfg.cohort,
+                'status': st,
+                'oom_error': oom_err,
+                'error': gen_err,
+                'telemetry': {
+                    'vcpu_count': cpu_snap['vcpu_count'],
+                    'cpu_util_percent': cpu_snap['cpu_util_percent'],
+                    'process_rss_mb': max(ram_snap['process_rss_mb'], ram_after['process_rss_mb']),
+                    'process_tree_rss_mb': max(ram_snap['process_tree_rss_mb'], ram_after['process_tree_rss_mb']),
+                    'system_ram_used_mb': ram_after['system_ram_used_mb'],
+                    'gpu_util_percent': gpu_after['gpu_util_percent'] if gpu_after['gpu_util_percent'] is not None else gpu_snap['gpu_util_percent'],
+                    'torch_allocated_peak_mb': gpu_after['torch_allocated_peak_mb'],
+                    'torch_reserved_peak_mb': gpu_after['torch_reserved_peak_mb'],
+                    'dataset_staging_seconds': round(staging_s, 4),
+                    'estimated_unit_storage_mb': storage_est['estimated_unit_storage_mb'],
+                    'storage_breakdown': storage_est,
+                },
+                'measured': pilot_out['measured'] if pilot_out else None,
+                'projected': pilot_out['projected'] if (pilot_out and st == 'BENCHMARK_OK') else {'projection_valid': False, 'reason': st},
+            }
+            records.append(rec)
+
+            if sweep_pairs and len(sweep_records) == 0 and st in ('BENCHMARK_OK', 'DIAGNOSTIC_CPU_ONLY'):
+                for sw in build_diagnostic_sweep_configs(cfg, sweep_pairs):
+                    sw_cfg = sw['config']
+                    sw_oom = None
+                    sw_err = None
+                    sw_out = None
+                    try:
+                        sw_loader, _, _, sw_counts, _, _ = prepare_real_fold_loaders(
+                            folds_dir=mroot, images_root=iroot, cfg=sw_cfg,
+                            batch_size=sw['batch_size'], num_workers=sw['num_workers'],
+                            pin_memory=pin_memory and is_cuda, patient_map=patient_map,
+                        )
+                        sw_model = JournalGradingModel(sw_cfg.model)
+                        sw_obj = JournalObjective(sw_cfg.objective, natural_train_counts=sw_counts)
+                        sw_out = run_pilot_profile(
+                            cfg=sw_cfg, model=sw_model, objective=sw_obj, loader=sw_loader,
+                            n_train_images_full=int(sw_counts.sum()),
+                            output_path=out / f'diag_sweep_{tkey}_f{fid}_bs{sw["batch_size"]}_nw{sw["num_workers"]}.json',
+                            device=dev, n_profile_steps=1, n_warmup_steps=0,
+                        )
+                        del sw_model, sw_obj, sw_loader
+                    except Exception as exc:
+                        if isinstance(exc, torch.cuda.OutOfMemoryError) or ('out of memory' in str(exc).lower()):
+                            sw_oom = str(exc)
+                        else:
+                            sw_err = repr(exc)
+                    sweep_records.append({
+                        'target_key': tkey,
+                        'fold_id': int(fid),
+                        'batch_size': sw['batch_size'],
+                        'num_workers': sw['num_workers'],
+                        'diagnostic_only': True,
+                        'production_batch_size_unchanged': int(cfg.training.batch_size),
+                        'status': 'CUDA_OOM' if sw_oom else ('FAILED' if sw_err else ('DIAGNOSTIC_CPU_ONLY' if not is_cuda else 'BENCHMARK_OK')),
+                        'oom_error': sw_oom,
+                        'error': sw_err,
+                        'measured': sw_out['measured'] if sw_out else None,
+                    })
+
+            if n_oom > 0 and n_ok == 0 and n_cpu == 0 and n_fail == 0:
+                cur_status = 'CUDA_OOM'
+            elif n_oom > 0 or n_fail > 0 or n_cpu > 0 or n_blocked > 0:
+                cur_status = 'RESOURCE_BENCHMARK_PARTIAL'
+            else:
+                cur_status = 'RESOURCE_BENCHMARK_COMPLETE'
+            atomic_write_json(bench_path, {
+                'status': cur_status,
+                'allow_draft_plan_benchmark': True,
+                'plan_status': plan_status,
+                'counts': {'ok': n_ok, 'cpu_diag': n_cpu, 'oom': n_oom, 'failed': n_fail, 'blocked': n_blocked},
+                'records': records,
+                'diagnostic_sweeps': sweep_records,
+            })
+
+    final_status = (
+        'CUDA_OOM' if (n_oom > 0 and n_ok == 0 and n_cpu == 0 and n_fail == 0)
+        else ('FAILED' if (n_fail > 0 and n_ok == 0 and n_cpu == 0 and n_oom == 0)
+              else ('RESOURCE_BENCHMARK_PARTIAL' if (n_oom > 0 or n_fail > 0 or n_cpu > 0 or n_blocked > 0)
+                    else 'RESOURCE_BENCHMARK_COMPLETE'))
+    )
+    summary_payload = {
+        'status': final_status,
+        'allow_draft_plan_benchmark': True,
+        'plan_status': plan_status,
+        'counts': {'ok': n_ok, 'cpu_diag': n_cpu, 'oom': n_oom, 'failed': n_fail, 'blocked': n_blocked},
+        'benchmark_json': str(bench_path),
+        'records': records,
+        'diagnostic_sweeps': sweep_records,
+    }
+    atomic_write_json(bench_path, summary_payload)
+    return summary_payload
+
+
 def run_pilot(
     output_dir: Path,
     folds_dir: Optional[Path] = None,
@@ -6955,12 +8006,10 @@ def run_pilot(
     allow_cpu_diagnostic: bool = ALLOW_CPU_PILOT_DIAGNOSTIC,
     show_progress: bool = True,
 ) -> Dict[str, Any]:
-    """Profile smallest (fold 4 EyePACS) and largest (fold 1 IDRiD) folds with strict plan/GPU guards."""
     out = Path(output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     ws = Path(workspace).resolve() if workspace is not None else (out / '_staging_workspace')
 
-    # Never bypass verify_frozen_plan with allow_test_only=True in production pilot
     plan_lock = verify_frozen_plan(plan_path, plan_lock_path, allow_test_only=smoke)
 
     if smoke:
@@ -7035,35 +8084,19 @@ def run_pilot(
     for fid in (4, 1):
         cohort = CANONICAL_FOLD_TO_COHORT[fid]
         mspec = ModelSpec(
-            head_type='clm',
-            clm_link='cloglog',
-            pretrained=not smoke,
-            use_local_branch=True,
-            use_nonlocal=not smoke,
-            use_quadrant_tokens=not smoke,
-            use_cbam=not smoke,
-            eval_patch_chunk_size=4 if smoke else 32,
+            head_type='clm', clm_link='cloglog', pretrained=not smoke,
+            use_local_branch=True, use_nonlocal=not smoke, use_quadrant_tokens=not smoke,
+            use_cbam=not smoke, eval_patch_chunk_size=4 if smoke else 32,
         )
         ospec = ObjectiveSpec(objective_id='clm_nll_qwk', use_qwk=True, target_qwk_weight=0.4, qwk_warmup_epochs=15)
-        tspec = TrainingSpec(
-            epochs=2 if smoke else 30,
-            batch_size=5 if smoke else 12,
-            amp_mode='none' if dev == 'cpu' else 'auto',
-        )
+        tspec = TrainingSpec(epochs=2 if smoke else 30, batch_size=5 if smoke else 12, amp_mode='none' if dev == 'cpu' else 'auto')
         run_label = 'pilot_smoke' if smoke else ('pilot_cpu_diagnostic' if is_cpu_diag else 'pilot_profile_v1')
         cfg = JournalExperimentConfig(
             study_id='TEST_ONLY_PILOT' if smoke else ('DIAGNOSTIC_CPU_PILOT' if is_cpu_diag else 'mlwa_dr_ordinal_extension'),
             protocol_id='TEST_ONLY_PILOT' if smoke else 'mlwa_journal_v1',
-            run_id=run_label,
-            experiment='PILOT',
-            config_id='E2_D_clm_cloglog_nll_qwk',
-            fold_id=fid,
-            cohort=cohort,
-            seeds=SeedConfig(seed_train=0),
-            model=mspec,
-            objective=ospec,
-            training=tspec,
-            is_test_only=smoke,
+            run_id=run_label, experiment='PILOT', config_id='E2_D_clm_cloglog_nll_qwk',
+            fold_id=fid, cohort=cohort, seeds=SeedConfig(seed_train=0),
+            model=mspec, objective=ospec, training=tspec, is_test_only=smoke,
         )
         model = JournalGradingModel(mspec)
         if smoke:
@@ -7076,12 +8109,8 @@ def run_pilot(
         else:
             assert resolved_manifest_root is not None and resolved_images_root is not None
             loader, _, _, nat_counts, _, _ = prepare_real_fold_loaders(
-                folds_dir=resolved_manifest_root,
-                images_root=resolved_images_root,
-                cfg=cfg,
-                num_workers=num_workers,
-                pin_memory=pin_memory and ('cuda' in dev),
-                patient_map=patient_map,
+                folds_dir=resolved_manifest_root, images_root=resolved_images_root, cfg=cfg,
+                num_workers=num_workers, pin_memory=pin_memory and ('cuda' in dev), patient_map=patient_map,
             )
             n_full = int(nat_counts.sum())
             warmup_use = int(n_warmup_steps)
@@ -7089,15 +8118,9 @@ def run_pilot(
 
         obj = JournalObjective(ospec, natural_train_counts=nat_counts)
         rep = run_pilot_profile(
-            cfg=cfg,
-            model=model,
-            objective=obj,
-            loader=loader,
-            n_train_images_full=n_full,
+            cfg=cfg, model=model, objective=obj, loader=loader, n_train_images_full=n_full,
             output_path=out / f'pilot_fold_{fid}_{cohort}.json',
-            device=dev,
-            n_profile_steps=steps_use,
-            n_warmup_steps=warmup_use,
+            device=dev, n_profile_steps=steps_use, n_warmup_steps=warmup_use,
         )
         del model
         gc.collect()
@@ -7121,8 +8144,8 @@ def write_provenance_bundle(
     status_str: str,
     error_repr: Optional[str] = None,
 ) -> None:
-    """Persist runtime config, environment freeze, code/plan digests, and execution status."""
     out = Path(output_dir).resolve()
+    _assert_drive_mounted_for_path(out)
     out.mkdir(parents=True, exist_ok=True)
     atomic_write_json(out / 'runtime_config.json', runtime_cfg)
 
@@ -7172,9 +8195,9 @@ def write_provenance_bundle(
 
 
 def execute_notebook_mode(runtime_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Execute the configured Notebook 06 mode end-to-end with persistent provenance logging."""
     mode = runtime_cfg['mode']
     out = Path(runtime_cfg['mode_output_dir']).resolve()
+    _assert_drive_mounted_for_path(out)
     out.mkdir(parents=True, exist_ok=True)
     ws = Path(runtime_cfg['work']).resolve()
 
@@ -7182,13 +8205,13 @@ def execute_notebook_mode(runtime_cfg: Dict[str, Any]) -> Dict[str, Any]:
         if mode == 'list_jobs':
             df = build_expanded_job_matrix(include_fallback=True)
             df.to_csv(out / 'expanded_job_matrix.csv', index=False)
+            scenarios = build_workload_scenarios()
+            atomic_write_json(out / 'workload_scenarios.json', scenarios)
             summary_txt = df.groupby(['experiment', 'priority', 'is_unique_training_job']).size().to_string()
             print(summary_txt)
             res = {'status': 'LIST_JOBS_OK', 'total_rows': int(len(df)), 'output_dir': str(out)}
         elif mode == 'dry_run':
-            plan_info = inspect_analysis_plan_status(
-                Path(runtime_cfg['plan_path']), Path(runtime_cfg['plan_lock_path'])
-            )
+            plan_info = inspect_analysis_plan_status(Path(runtime_cfg['plan_path']), Path(runtime_cfg['plan_lock_path']))
             res = {'status': 'DRY_RUN_OK', 'runtime_config': runtime_cfg, 'plan_status': plan_info}
         elif mode == 'smoke':
             res = run_pilot(
@@ -7198,7 +8221,31 @@ def execute_notebook_mode(runtime_cfg: Dict[str, Any]) -> Dict[str, Any]:
                 smoke=True,
                 device='cpu',
             )
-        elif mode == 'pilot':
+        elif mode == 'resource_benchmark':
+            res = run_unified_resource_benchmark(
+                output_dir=out,
+                folds_dir=Path(runtime_cfg['fold_source']),
+                image_source=Path(runtime_cfg['image_source']),
+                plan_path=Path(runtime_cfg['plan_path']),
+                plan_lock_path=Path(runtime_cfg['plan_lock_path']),
+                workspace=ws,
+                manifest_root_override=Path(runtime_cfg['manifest_root_override']) if runtime_cfg.get('manifest_root_override') else None,
+                image_root_override=Path(runtime_cfg['image_root_override']) if runtime_cfg.get('image_root_override') else None,
+                patient_map=Path(runtime_cfg['patient_map']) if runtime_cfg.get('patient_map') else None,
+                targets=BENCHMARK_TARGETS,
+                folds=BENCHMARK_FOLDS,
+                sweep_pairs=DIAGNOSTIC_SWEEP_PAIRS,
+                device='auto',
+                num_workers=int(runtime_cfg.get('dataloader_num_workers', 0)),
+                pin_memory=bool(runtime_cfg.get('pin_memory', False)),
+                n_warmup_steps=int(BENCHMARK_WARMUP_STEPS),
+                n_profile_steps=int(BENCHMARK_PROFILE_STEPS),
+                pretrained=bool(BENCHMARK_PRETRAINED),
+                allow_cpu_diagnostic=bool(runtime_cfg.get('allow_cpu_benchmark_diagnostic', False)),
+                stage_dir_to_ssd=bool(runtime_cfg.get('stage_drive_dir_to_ssd', False)),
+                show_progress=SHOW_PROGRESS,
+            )
+        elif mode in ('pilot', 'production'):
             res = run_pilot(
                 output_dir=out,
                 folds_dir=Path(runtime_cfg['fold_source']),
@@ -7249,11 +8296,12 @@ def execute_notebook_mode(runtime_cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description='06: MLWA journal preflight audit, job matrix, and pilot profiler.')
+    p = argparse.ArgumentParser(description='06: MLWA journal preflight audit, job matrix, and unified benchmarker.')
     p.add_argument('--preflight', action='store_true', help='Run non-destructive asset/manifest/P0 audit.')
     p.add_argument('--list-jobs', action='store_true', help='Print expanded job matrix summary and exit.')
     p.add_argument('--dry-run', action='store_true', help='Validate arguments/paths cleanly without training.')
-    p.add_argument('--pilot', action='store_true', help='Run bounded pilot step/VRAM profiler on folds 4 & 1.')
+    p.add_argument('--resource-benchmark', action='store_true', help='Run draft-plan source-only resource benchmark.')
+    p.add_argument('--pilot', action='store_true', help='Run frozen-plan pilot profiler on folds 4 & 1.')
     p.add_argument('--smoke', action='store_true', help='Run TEST_ONLY CPU smoke pilot on synthetic fixtures.')
     p.add_argument('--folds-dir', type=Path, default=None)
     p.add_argument('--images-root', type=Path, default=None)
@@ -7272,7 +8320,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     paths = resolve_runtime_paths()
-
     out_dir = Path(args.output_dir) if args.output_dir is not None else Path(paths['journal_output'])
     plan_p = Path(args.plan_path) if args.plan_path is not None else Path(paths['plan_path'])
     lock_p = Path(args.plan_lock_path) if args.plan_lock_path is not None else Path(paths['plan_lock_path'])
@@ -7281,11 +8328,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         df = build_expanded_job_matrix(include_fallback=True)
         print(df.groupby(['experiment', 'priority', 'is_unique_training_job']).size().to_string())
         return 0
-
     if args.dry_run:
         print(json.dumps({'status': 'DRY_RUN_OK', 'output_dir': str(out_dir), 'p0_dir': str(args.p0_dir or paths['p0_run'])}, indent=2))
         return 0
-
+    if args.resource_benchmark:
+        res = run_unified_resource_benchmark(
+            output_dir=out_dir,
+            folds_dir=args.folds_dir or paths['fold_source'],
+            image_source=None if args.images_root is not None else paths['image_source'],
+            image_root_override=args.images_root,
+            plan_path=plan_p,
+            plan_lock_path=lock_p,
+            workspace=paths['work'],
+            patient_map=args.patient_map or paths['patient_map'],
+            device=args.device,
+            allow_cpu_diagnostic=args.allow_cpu_diagnostic,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
     if args.smoke or args.pilot:
         res = run_pilot(
             output_dir=out_dir,
@@ -7302,7 +8362,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0
-
     res = run_preflight_audit(
         folds_dir=args.folds_dir or paths['fold_source'],
         p0_dir=args.p0_dir or paths['p0_run'],
@@ -7341,3 +8400,4 @@ if __name__ == '__main__' and _running_in_notebook():
 # %%
 if __name__ == '__main__' and not _running_in_notebook():
     raise SystemExit(main())
+

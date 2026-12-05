@@ -84,3 +84,29 @@ Verified directly against `D:\Github\deep-learning-for-computer-vision\data\proc
 3. **Appendix B `"V3 + class-balanced CE"`**: V3 uses a scalar CLM head trained with categorical NLL, not a nominal Softmax CE logit vector. Journal `E4` keeps nominal `cui_cb_ce` & `menon_logit_adj_ce` strictly paired against Softmax-CE baseline (`A`), with optional typed CLM variants (`clm_cui_weighted_nll`, `clm_logprob_adjusted_nll`) separated as extra arms.
 4. **Literature table verification**: Primary papers verified directly: Cui et al. (CVPR 2019), Menon et al. (ICLR 2021), Kang et al. (ICLR 2020), Kirichenko et al. (ICLR 2023), Guo et al. (ICML 2017), Hewitt & Liang (EMNLP 2019), Saerens et al. (Neural Comp 2002), Lipton et al. (ICML 2018), Galdran et al. (MICCAI 2020 Cost-Sensitive Regularization: $\mathcal{L}_{\mathrm{CE}} + \lambda \sum_c M_{y,c} p_c$, $M_{y,c}=|y-c|^2$). Stelter et al. (NLDL PMLR 2026 `exp_MSE`) lacks a verified equation in the offline workspace and is therefore gated as **`NEEDS_METHOD_SPEC`**.
 5. **What cannot be satisfied from saved summaries alone**: E2 2×2 factorial (`72` runs), E2b logit link (`18` runs), E4 baselines (`36` runs), per-epoch `source_val` probability trajectories, patient-cluster CIs (blocked by `legacy_unverified` identity keys), and 25-epoch historical 5-head pooled evaluation (blocked by `PENDING_ASSETS` of trained checkpoints).
+
+---
+
+## 6. Read-Only Protected Baseline SHA-256 Snapshot (`2026-12-05`, Pre-Audit `006-mlwa-coverage-audit-baselines`)
+
+Verified via `git status --short` (zero diffs on protected paths) and baseline `pytest` (`36 passed` across `tests/test_smoke.py`, `tests/test_camera_ready.py`, `tests/test_mlwa_journal_models_and_objectives.py`). `docs/mlwa/analysis_plan.lock.json` is confirmed absent (`analysis_plan.md` remains `DRAFT`).
+
+```text
+154e49f7eb69eb07241b178c2a1bf0fa10e62868b91a5e593ca4be2d7800e99d  docs/mlwa/analysis_plan.md
+988f84c444cc152172c275c849e478d6c147af30dd785e08560fb8dadb015c24  notebooks/mlwa/00_P0_historical_reproduction.ipynb
+20ccc36da989fce249d47dc6df31ab2bc20d0082a9571922c8d19e59f7977788  notebooks/mlwa/01_E0_decision_optimization_resume_v2.ipynb
+c76cb38034aaed16164d22d9e1b4ac8774e58ea4ca76e2f8e1611faa783c6ae3  notebooks/mlwa/02_E1_representation_probes_resume_v2.ipynb
+a4f661adafb183e7b234ef6e69e2dc0bfb80a1432beff0d5d72b9640d41253d7  notebooks/mlwa/03_thesis_supplementary_analyses.ipynb
+c814a7cf7d7631c7edd1e49b0dbeda30d8e03be7ce3a7a238cae109af2f23057  notebooks/mlwa/04_generate_thesis_figures.ipynb
+9c4c64f2931c4ce8657dac1b9e089923408e8f3edc29c8f2754a2e91fd7072c0  notebooks/mlwa/05_within1_transition_decomposition.ipynb
+ec0255e0409dc1fbff81c31af13326a48c7c4a4287e5f9c82678e773363e2eaf  result/p0_fp32_main_lodo_v1/G0_STATUS.json
+c88045891d05ec756806985d645d126ce51a673a65919bb0ed6daab3f2dbbc97  result/p0_fp32_main_lodo_v1_e0_resume_v2/RUN_STATUS.json
+9791b1dcd1d5ab8ba5a989def209ef5b1bfcfc22edcccd3ba66abc865a59c640  result/p0_fp32_main_lodo_v1_e1_resume_v2/RUN_STATUS.json
+7ae88ac760e37df8318ccba384bda049ef6e100dbf7cddc86974e99b9a91a66e  result/thesis_supplementary_v1/analysis_status.csv
+6b767e235f27b099cb3ddb94f883a002e34061fa9eb3353988ce3f43bd575526  workflows/mlwa/00_P0_historical_reproduction.py
+c1e1a76e79b68ae2ce7a0245b08e7f71510d6c4fec4125f93ad34f909bcf02cf  workflows/mlwa/01_E0_decision_optimization_resume_v2.py
+d413c58b3dbab3d30101d3ff2dc440eb1d51b91141ce71251e8220a2128e3559  workflows/mlwa/02_E1_representation_probes_resume_v2.py
+449fb979e3e2e5c94a5789a559f8dd202a4c59f8865bc16721e13c0a302b240f  workflows/mlwa/03_thesis_supplementary_analyses.py
+b671a18a8a903c4bd9845413de3ecd7d9df158c5cabb225faa5ae54f54b40dcf  workflows/mlwa/04_generate_thesis_figures.py
+2c9d849ba33705d64c2c1058fc32c21c162f547f43b3b935ac07816c1aa5c661  workflows/mlwa/05_within1_transition_decomposition.py
+```

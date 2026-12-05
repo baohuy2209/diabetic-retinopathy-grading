@@ -92,16 +92,23 @@ class ObjectiveSpec:
     logit_adj_tau_train: float = 1.0
     galdran_lambda: float = 1.0
     galdran_power: int = 2
+    galdran_normalize_cost: bool = False
     allow_combined_rebalancing: bool = False
 
     def validate(self, model: ModelSpec, sampling_policy: str) -> None:
         if self.objective_id == "exp_mse":
             raise NotImplementedError(
-                "NEEDS_METHOD_SPEC: verify exact Stelter et al. (NLDL 2026) exp_MSE formula "
-                "from primary PMLR publication before enabling."
+                "BLOCKED_BY_REFERENCE (NEEDS_METHOD_SPEC): Stelter et al. (NLDL 2026, PMLR Vol. 307, "
+                "pp. 388-414; Trustworthy-AI-UU-NKI/Ordinal-DR-Grading: utils/losses.py) exp_MSE "
+                "exact equation and source code are not verified offline. Do not invent from name."
             )
         if self.objective_id not in VALID_OBJECTIVES:
             raise ValueError(f"Unsupported objective_id '{self.objective_id}'.")
+
+        if isinstance(self.galdran_power, bool) or self.galdran_power not in (1, 2):
+            raise ValueError(f"galdran_power must be 1 or 2, got {self.galdran_power!r}.")
+        if self.galdran_lambda < 0.0:
+            raise ValueError(f"galdran_lambda must be >= 0.0, got {self.galdran_lambda}.")
 
         is_softmax_obj = self.objective_id in (
             "softmax_ce",
